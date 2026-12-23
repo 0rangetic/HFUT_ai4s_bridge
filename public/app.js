@@ -1,6 +1,7 @@
 const $ = (id) => document.getElementById(id);
 let dirtyUpstreamUrl = false;
 let dirtyKeepalive = false;
+let dirtyQuotaForm = false;
 
 function showToast(msg) {
   const el = $('toast');
@@ -28,7 +29,7 @@ function setPill(el, cls, text) {
 }
 
 function renderStatus(data) {
-  const { bridge, config, webvpn, metrics, clash } = data;
+  const { bridge, config, webvpn, metrics, clash, poolSummary, quota } = data;
   const tsUrl = bridge.tailscaleUrl || 'https://your-node.tailxxxxx.ts.net:8443';
   $('kpiTailscaleUrl').textContent = tsUrl;
   $('kpiBridgeMode').textContent = `${bridge.host}:${bridge.port} (${bridge.mode === 'webvpn' ? 'WebVPN模式' : '校内直连模式'})`;
@@ -65,9 +66,36 @@ function renderStatus(data) {
   $('kpiSuccessRate').textContent = total > 0 ? `成功${metrics.successRequests} · 成功率${rate}%` : '暂无请求';
   $('kpiLatency').textContent = `${metrics.avgLatencyMs || 0} ms`;
 
-  const keyOk = config.ai4sApiKeySet ? 'AI4S Key已填' : 'AI4S Key未填';
-  const tokOk = config.bridgeTokenSet ? 'Token已设' : 'Token未设';
+  const keyOk =
+    poolSummary && poolSummary.totalKeys > 0
+      ? `池Key ${poolSummary.healthyKeys}/${poolSummary.totalKeys}`
+      : config.ai4sApiKeySet
+        ? 'AI4S Key已填'
+        : 'AI4S Key未填';
+  const tokOk =
+    poolSummary && poolSummary.totalClients > 0
+      ? `成员Token ${poolSummary.enabledClients}/${poolSummary.totalClients}`
+      : config.bridgeTokenSet
+        ? 'Token已设'
+        : 'Token未设';
   $('kpiSecretsState').textContent = `${keyOk} · ${tokOk}`;
+
+  if (poolSummary) {
+    const badgeCls =
+      poolSummary.totalKeys === 0
+        ? 'pill-muted'
+        : poolSummary.healthyKeys > 0
+          ? 'pill-ok'
+          : 'pill-err';
+    setPill(
+      $('poolSummaryBadge'),
+      badgeCls,
+      `可用Key ${poolSummary.healthyKeys}/${poolSummary.totalKeys} · 成员 ${poolSummary.enabledClients}`
+    );
+    if (document.activeElement !== $('poolStrategySelect')) {
+      $('poolStrategySelect').value = poolSummary.strategy || 'round_robin';
+    }
+  }
 
   // 表单状态同步（不覆盖用户尚未保存的编辑内容）
   if (!dirtyUpstreamUrl && document.activeElement !== $('upstreamBaseUrl')) {
@@ -107,6 +135,71 @@ function renderStatus(data) {
       $('clashDesc').textContent = '未检测到Clash Verge Merge.yaml路径。';
     }
   }
+
+  if (quota) {
+    renderQuota(quota);
+  }
+}
+
+function renderQuota(quota) {
+  if (!quota) return;
+  const cfg = quota.config || {};
+  const rt = quota.runtime || {};
+
+  const badge = $('quotaStatusBadge');
+  const tripBanner = $('quotaTripBanner');
+  if (!cfg.enabled) {
+    setPill(badge, 'pill-muted', '未启用');
+    tripBanner.classList.add('hidden');
+  } else if (rt.tripped) {
+    setPill(badge, 'pill-err', '已熔断拦截');
+    $('quotaTripReason').textContent = `熔断原因：${rt.tripReason || '已达额度上限'}（${rt.trippedAt || ''}）`;
+    tripBanner.classList.remove('hidden');
+  } else {
+    setPill(badge, 'pill-ok', '监控保护中');
+    tripBanner.classList.add('hidden');
+  }
+
+  $('quotaLastBalance').textContent =
+    rt.lastBalance !== null && rt.lastBalance !== undefined ? String(rt.lastBalance) : '--';
+  const keyEntries = Object.values(rt.keyStates || {});
+  if (keyEntries.length > 1) {
+    const summary = keyEntries
+      .map((ks) => `${ks.name || 'Key'}:${ks.lastBalance ?? '--'}${ks.tripped ? '(已熔断)' : ''}`)
+      .join(' | ');
+    $('quotaCheckMeta').textContent = rt.lastCheckError
+      ? `${summary} · 错误: ${rt.lastCheckError}`
+      : `${rt.lastCheckedAt || ''} · ${summary}`;
+  } else if (rt.lastCheckError) {
+    $('quotaCheckMeta').textContent = `${rt.lastCheckedAt || '查询失败'} · ${rt.lastCheckError}`;
+  } else if (rt.lastCheckedAt) {
+    $('quotaCheckMeta').textContent = `${rt.lastCheckedAt}${rt.lastBalancePath ? ` · 字段: ${rt.lastBalancePath}` : ''}`;
+  } else {
+    $('quotaCheckMeta').textContent = '尚未查询';
+  }
+
+  $('quotaDailyTokens').textContent = Number(rt.dailyTokens || 0).toLocaleString();
+  $('quotaDailyLimitHint').textContent =
+    cfg.maxDailyTokens > 0 ? `每日上限：${Number(cfg.maxDailyTokens).toLocaleString()}` : '每日上限：不限制';
+
+  $('quotaTotalTokens').textContent = Number(rt.totalTokens || 0).toLocaleString();
+  $('quotaTotalLimitHint').textContent =
+    cfg.maxTotalTokens > 0 ? `累计上限：${Number(cfg.maxTotalTokens).toLocaleString()}` : '累计上限：不限制';
+
+  const quotaForm = $('quotaForm');
+  const editingQuota = quotaForm && quotaForm.contains(document.activeElement);
+  if (!dirtyQuotaForm && !editingQuota) {
+    $('quotaEnabled').checked = Boolean(cfg.enabled);
+    $('quotaAction').value = cfg.action || 'circuit_break';
+    $('quotaBalanceUrl').value = cfg.balanceUrl || '';
+    $('quotaBalanceMethod').value = cfg.balanceMethod || 'GET';
+    $('quotaBalanceJsonPath').value = cfg.balanceJsonPath || '';
+    $('quotaMinBalance').value =
+      cfg.minRemainingBalance === null || cfg.minRemainingBalance === undefined ? '' : cfg.minRemainingBalance;
+    $('quotaPollSec').value = cfg.pollIntervalSec ?? 60;
+    $('quotaMaxDailyTokens').value = cfg.maxDailyTokens ?? 0;
+    $('quotaMaxTotalTokens').value = cfg.maxTotalTokens ?? 0;
+  }
 }
 
 function createLogRow(entry) {
@@ -122,6 +215,8 @@ function createLogRow(entry) {
     <td>${escapeHtml(entry.time)}</td>
     <td><code>${escapeHtml(entry.method)} ${escapeHtml(entry.path)}</code></td>
     <td><code>${escapeHtml(entry.model || '-')}</code></td>
+    <td>${escapeHtml(entry.clientName || '-')}</td>
+    <td>${escapeHtml(entry.keyName || '-')}</td>
     <td><span class="pill ${statusCls}">${escapeHtml(String(entry.status))}</span></td>
     <td>${escapeHtml(String(entry.durationMs))} ms</td>
     <td>${escapeHtml(entry.kind || 'proxy')}</td>
@@ -153,14 +248,89 @@ function prependLog(entry) {
   }
 }
 
+function renderPool(pool) {
+  if (!pool) return;
+  if (document.activeElement !== $('poolStrategySelect')) {
+    $('poolStrategySelect').value = pool.strategy || 'round_robin';
+  }
+  $('poolLegacyKeyHint').textContent = pool.legacyKeyConfigured
+    ? '已配置.env单Key（池为空时自动回退）'
+    : '未配置.env单Key';
+  $('poolLegacyTokenHint').textContent = pool.legacyTokenConfigured
+    ? '全局BRIDGE_TOKEN仍可兼容使用'
+    : '仅使用独立成员Token';
+
+  const keysBody = $('poolKeysBody');
+  keysBody.innerHTML = '';
+  if (!pool.keys || pool.keys.length === 0) {
+    keysBody.innerHTML = '<tr><td colspan="5" class="field-hint">暂无池内Key，请在上方添加</td></tr>';
+  } else {
+    for (const k of pool.keys) {
+      const tr = document.createElement('tr');
+      let pillCls = 'pill-ok';
+      let statusText = '正常';
+      if (!k.enabled) {
+        pillCls = 'pill-muted';
+        statusText = '已禁用';
+      } else if (k.status === 'cooldown') {
+        pillCls = 'pill-warn';
+        statusText = `冷却(${k.cooldownRemainingSec}s)`;
+      } else if (k.status === 'invalid') {
+        pillCls = 'pill-err';
+        statusText = '已失效';
+      }
+      const errTip = k.lastError ? ` title="${escapeHtml(k.lastError)}"` : '';
+      tr.innerHTML = `
+        <td><strong>${escapeHtml(k.name)}</strong></td>
+        <td><code>${escapeHtml(k.apiKeyMasked)}</code></td>
+        <td><span class="pill ${pillCls}"${errTip}>${escapeHtml(statusText)}</span></td>
+        <td>${k.successCount} / ${k.errorCount}</td>
+        <td class="actions-cell">
+          <button class="btn-mini pool-key-action" data-action="test" data-id="${escapeHtml(k.id)}" type="button">测试</button>
+          ${k.status !== 'healthy' ? `<button class="btn-mini pool-key-action" data-action="reset" data-id="${escapeHtml(k.id)}" type="button">恢复</button>` : ''}
+          <button class="btn-mini pool-key-action" data-action="toggle" data-id="${escapeHtml(k.id)}" data-enabled="${k.enabled ? '1' : '0'}" type="button">${k.enabled ? '禁用' : '启用'}</button>
+          <button class="btn-mini btn-danger-text pool-key-action" data-action="delete" data-id="${escapeHtml(k.id)}" type="button">删除</button>
+        </td>
+      `;
+      keysBody.appendChild(tr);
+    }
+  }
+
+  const clientsBody = $('poolClientsBody');
+  clientsBody.innerHTML = '';
+  if (!pool.clients || pool.clients.length === 0) {
+    clientsBody.innerHTML = '<tr><td colspan="5" class="field-hint">暂无独立成员，请在上方添加</td></tr>';
+  } else {
+    for (const c of pool.clients) {
+      const tr = document.createElement('tr');
+      const statusPill = c.enabled
+        ? '<span class="pill pill-ok">启用</span>'
+        : '<span class="pill pill-muted">禁用</span>';
+      tr.innerHTML = `
+        <td><strong>${escapeHtml(c.name)}</strong> ${statusPill}</td>
+        <td><code>${escapeHtml(c.tokenMasked)}</code></td>
+        <td>${c.requestCount} (${c.successCount}/${c.errorCount})</td>
+        <td class="field-hint">${escapeHtml(c.lastUsedAt || '-')}</td>
+        <td class="actions-cell">
+          <button class="btn-mini pool-client-action" data-action="toggle" data-id="${escapeHtml(c.id)}" data-enabled="${c.enabled ? '1' : '0'}" type="button">${c.enabled ? '禁用' : '启用'}</button>
+          <button class="btn-mini btn-danger-text pool-client-action" data-action="delete" data-id="${escapeHtml(c.id)}" type="button">删除</button>
+        </td>
+      `;
+      clientsBody.appendChild(tr);
+    }
+  }
+}
+
 async function refreshAll() {
   try {
-    const [statusData, logsData] = await Promise.all([
+    const [statusData, logsData, poolData] = await Promise.all([
       apiJson('/api/status'),
       apiJson('/api/logs'),
+      apiJson('/api/pool'),
     ]);
     renderStatus(statusData);
     renderLogs(logsData.logs || []);
+    renderPool(poolData);
   } catch (err) {
     showToast(`刷新失败：${err.message}`);
   }
@@ -333,6 +503,124 @@ function bindEvents() {
     const benchBtn = e.target.closest('.run-bench-btn');
     if (benchBtn) {
       await runBenchmarkForModel(benchBtn.getAttribute('data-model'));
+      return;
+    }
+
+    const keyActBtn = e.target.closest('.pool-key-action');
+    if (keyActBtn) {
+      const action = keyActBtn.getAttribute('data-action');
+      const id = keyActBtn.getAttribute('data-id');
+      try {
+        if (action === 'test') {
+          showToast('正在测试Key连通性...');
+          const res = await apiJson('/api/pool/keys/test', {
+            method: 'POST',
+            body: JSON.stringify({ id }),
+          });
+          renderPool(res.pool);
+          showToast(res.ok ? `Key测试通过 (${res.latencyMs}ms)` : `Key测试失败 (${res.status}): ${res.message}`);
+        } else if (action === 'reset') {
+          const res = await apiJson('/api/pool/keys/reset', {
+            method: 'POST',
+            body: JSON.stringify({ id }),
+          });
+          renderPool(res.pool);
+          showToast('已恢复Key为正常状态');
+        } else if (action === 'toggle') {
+          const enabled = keyActBtn.getAttribute('data-enabled') !== '1';
+          const res = await apiJson('/api/pool/keys/toggle', {
+            method: 'POST',
+            body: JSON.stringify({ id, enabled }),
+          });
+          renderPool(res.pool);
+        } else if (action === 'delete') {
+          const res = await apiJson('/api/pool/keys/delete', {
+            method: 'POST',
+            body: JSON.stringify({ id }),
+          });
+          renderPool(res.pool);
+          showToast('已删除Key');
+        }
+      } catch (err) {
+        showToast(`操作失败：${err.message}`);
+      }
+      return;
+    }
+
+    const clientActBtn = e.target.closest('.pool-client-action');
+    if (clientActBtn) {
+      const action = clientActBtn.getAttribute('data-action');
+      const id = clientActBtn.getAttribute('data-id');
+      try {
+        if (action === 'toggle') {
+          const enabled = clientActBtn.getAttribute('data-enabled') !== '1';
+          const res = await apiJson('/api/pool/clients/toggle', {
+            method: 'POST',
+            body: JSON.stringify({ id, enabled }),
+          });
+          renderPool(res.pool);
+        } else if (action === 'delete') {
+          const res = await apiJson('/api/pool/clients/delete', {
+            method: 'POST',
+            body: JSON.stringify({ id }),
+          });
+          renderPool(res.pool);
+          showToast('已删除成员Token');
+        }
+      } catch (err) {
+        showToast(`操作失败：${err.message}`);
+      }
+    }
+  });
+
+  $('poolStrategySelect').addEventListener('change', async (e) => {
+    try {
+      const res = await apiJson('/api/pool/strategy', {
+        method: 'POST',
+        body: JSON.stringify({ strategy: e.target.value }),
+      });
+      renderPool(res.pool);
+      showToast(`已切换调度策略为：${e.target.value === 'round_robin' ? '轮询均摊' : '顺序消耗'}`);
+    } catch (err) {
+      showToast(`切换失败：${err.message}`);
+    }
+  });
+
+  $('poolKeyForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    try {
+      const name = $('poolKeyName').value.trim();
+      const apiKey = $('poolKeyValue').value.trim();
+      const res = await apiJson('/api/pool/keys', {
+        method: 'POST',
+        body: JSON.stringify({ name, apiKey }),
+      });
+      $('poolKeyName').value = '';
+      $('poolKeyValue').value = '';
+      renderPool(res.pool);
+      showToast(`已添加Key：${name}`);
+    } catch (err) {
+      showToast(`添加Key失败：${err.message}`);
+    }
+  });
+
+  $('poolClientForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    try {
+      const name = $('poolClientName').value.trim();
+      const token = $('poolClientToken').value.trim();
+      const res = await apiJson('/api/pool/clients', {
+        method: 'POST',
+        body: JSON.stringify({ name, token }),
+      });
+      $('poolClientName').value = '';
+      $('poolClientToken').value = '';
+      $('poolFreshTokenValue').textContent = res.token;
+      $('poolFreshTokenBanner').classList.remove('hidden');
+      renderPool(res.pool);
+      showToast(`已添加成员：${name}`);
+    } catch (err) {
+      showToast(`添加成员失败：${err.message}`);
     }
   });
 
@@ -473,6 +761,93 @@ function bindEvents() {
       await runBenchmarkForModel(m);
     }
     showToast('全部4个模型TPS测速完成');
+  });
+
+  $('quotaForm').addEventListener('input', () => {
+    dirtyQuotaForm = true;
+  });
+  $('quotaForm').addEventListener('change', () => {
+    dirtyQuotaForm = true;
+  });
+
+  $('quotaForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    try {
+      const minBalRaw = $('quotaMinBalance').value.trim();
+      const payload = {
+        enabled: $('quotaEnabled').checked,
+        action: $('quotaAction').value,
+        balanceUrl: $('quotaBalanceUrl').value.trim(),
+        balanceMethod: $('quotaBalanceMethod').value,
+        balanceJsonPath: $('quotaBalanceJsonPath').value.trim(),
+        minRemainingBalance: minBalRaw === '' ? null : Number(minBalRaw),
+        pollIntervalSec: Number($('quotaPollSec').value || 0),
+        maxDailyTokens: Number($('quotaMaxDailyTokens').value || 0),
+        maxTotalTokens: Number($('quotaMaxTotalTokens').value || 0),
+      };
+      const res = await apiJson('/api/quota/config', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      });
+      dirtyQuotaForm = false;
+      renderQuota(res.quota);
+      showToast('额度保护设置已保存并热生效');
+    } catch (err) {
+      showToast(`保存失败：${err.message}`);
+    }
+  });
+
+  $('btnCheckQuota').addEventListener('click', async () => {
+    try {
+      const res = await apiJson('/api/quota/check', { method: 'POST', body: '{}' });
+      renderQuota(res.quota);
+      if (res.ok) {
+        showToast(`查询成功，当前剩余额度：${res.balance}`);
+      } else {
+        showToast(`查询失败：${res.error}`);
+      }
+    } catch (err) {
+      showToast(`查询失败：${err.message}`);
+    }
+  });
+
+  $('btnUntripQuota').addEventListener('click', async () => {
+    try {
+      const res = await apiJson('/api/quota/trip', {
+        method: 'POST',
+        body: JSON.stringify({ tripped: false }),
+      });
+      renderQuota(res.quota);
+      showToast('已解除熔断，恢复API转发');
+    } catch (err) {
+      showToast(`操作失败：${err.message}`);
+    }
+  });
+
+  $('btnResetQuota').addEventListener('click', async () => {
+    try {
+      const res = await apiJson('/api/quota/reset', {
+        method: 'POST',
+        body: JSON.stringify({ untrip: true }),
+      });
+      renderQuota(res.quota);
+      showToast('已重置本地Token统计并解除熔断');
+    } catch (err) {
+      showToast(`重置失败：${err.message}`);
+    }
+  });
+
+  $('btnTripQuota').addEventListener('click', async () => {
+    try {
+      const res = await apiJson('/api/quota/trip', {
+        method: 'POST',
+        body: JSON.stringify({ tripped: true, reason: '控制台手动触发熔断' }),
+      });
+      renderQuota(res.quota);
+      showToast('已手动触发熔断拦截');
+    } catch (err) {
+      showToast(`操作失败：${err.message}`);
+    }
   });
 }
 

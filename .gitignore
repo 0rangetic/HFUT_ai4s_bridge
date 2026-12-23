@@ -4,6 +4,10 @@
 !.env.example
 .webvpn_cookie
 .webvpn_cookie*
+.pool.json
+.pool.json*
+.quota.json
+.quota.json*
 *.pem
 *.key
 

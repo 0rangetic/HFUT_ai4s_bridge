@@ -4,6 +4,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { createQuotaGuard } from './plugins/quota-guard.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -127,7 +128,7 @@ function formatEnvValue(val) {
 function writeFileAtomic(filePath, content) {
   const dir = path.dirname(filePath);
   if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-  const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+  const tmp = `${filePath}.${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString('hex')}.tmp`;
   fs.writeFileSync(tmp, content, 'utf8');
   fs.renameSync(tmp, filePath);
 }
@@ -150,6 +151,16 @@ function loadInitialConfig() {
     ? cookieFileSetting
     : path.resolve(path.dirname(ENV_FILE), cookieFileSetting);
 
+  const poolFileSetting = process.env.POOL_FILE || pick('POOL_FILE', '.pool.json');
+  const resolvedPoolFile = path.isAbsolute(poolFileSetting)
+    ? poolFileSetting
+    : path.resolve(path.dirname(ENV_FILE), poolFileSetting);
+
+  const quotaFileSetting = process.env.QUOTA_FILE || pick('QUOTA_FILE', '.quota.json');
+  const resolvedQuotaFile = path.isAbsolute(quotaFileSetting)
+    ? quotaFileSetting
+    : path.resolve(path.dirname(ENV_FILE), quotaFileSetting);
+
   return {
     bridgeHost: pick('BRIDGE_HOST', '127.0.0.1').trim(),
     bridgePort: Number(pick('BRIDGE_PORT', '18433')) || 18433,
@@ -161,6 +172,8 @@ function loadInitialConfig() {
     envWebvpnCookie: normalizeCookie(pick('WEBVPN_COOKIE', '')),
     cookieFileSetting,
     cookieFilePath: resolvedCookieFile,
+    poolFilePath: resolvedPoolFile,
+    quotaFilePath: resolvedQuotaFile,
     keepaliveMinutes: Math.max(0, Number(pick('WEBVPN_KEEPALIVE_MINUTES', '10')) || 0),
     upstreamTimeoutMs: Math.max(1000, Number(pick('UPSTREAM_TIMEOUT_MS', '300000')) || 300000),
     allowXApiKey: String(pick('ALLOW_X_API_KEY', 'true')).toLowerCase() !== 'false',
@@ -312,7 +325,16 @@ const webvpnState = {
 const logs = [];
 const sseClients = new Set();
 
-function emitLog({ method, path: reqPath, model = '-', status, durationMs, kind = 'proxy' }) {
+function emitLog({
+  method,
+  path: reqPath,
+  model = '-',
+  status,
+  durationMs,
+  kind = 'proxy',
+  clientName = '',
+  keyName = '',
+}) {
   const time = formatTimestamp();
   const entry = {
     id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
@@ -323,11 +345,21 @@ function emitLog({ method, path: reqPath, model = '-', status, durationMs, kind 
     status,
     durationMs,
     kind,
+    clientName,
+    keyName,
   };
   logs.unshift(entry);
   if (logs.length > MAX_LOGS) logs.length = MAX_LOGS;
 
-  console.log(`[${time}] ${method} ${reqPath} | model=${model} | status=${status} | ${durationMs}ms`);
+  const extra = [
+    clientName ? `client=${clientName}` : '',
+    keyName ? `key=${keyName}` : '',
+  ]
+    .filter(Boolean)
+    .join(' | ');
+  console.log(
+    `[${time}] ${method} ${reqPath} | model=${model} | status=${status} | ${durationMs}ms${extra ? ` | ${extra}` : ''}`
+  );
 
   const payload = `event: log\ndata: ${JSON.stringify(entry)}\n\n`;
   for (const client of sseClients) {
@@ -524,6 +556,247 @@ function resetKeepaliveTimer() {
   }
 }
 
+// ---------------- 中转池管理（多Key轮询与独立Token） ----------------
+
+const POOL_STRATEGIES = new Set(['round_robin', 'failover']);
+let roundRobinCursor = 0;
+
+function createDefaultPoolState() {
+  return {
+    strategy: 'round_robin',
+    keys: [],
+    clients: [],
+  };
+}
+
+function normalizePoolKey(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const apiKey = typeof raw.apiKey === 'string' ? raw.apiKey.trim() : '';
+  if (!apiKey) return null;
+  const status = raw.status === 'cooldown' || raw.status === 'invalid' ? raw.status : 'healthy';
+  return {
+    id: typeof raw.id === 'string' && raw.id.trim() ? raw.id.trim() : `k_${crypto.randomBytes(6).toString('hex')}`,
+    name: typeof raw.name === 'string' && raw.name.trim() ? raw.name.trim().slice(0, 48) : '未命名Key',
+    apiKey,
+    enabled: raw.enabled !== false,
+    status,
+    cooldownUntil: Number(raw.cooldownUntil) > 0 ? Number(raw.cooldownUntil) : 0,
+    lastError: typeof raw.lastError === 'string' ? raw.lastError.slice(0, 160) : '',
+    successCount: Math.max(0, Number(raw.successCount) || 0),
+    errorCount: Math.max(0, Number(raw.errorCount) || 0),
+    lastUsedAt: typeof raw.lastUsedAt === 'string' ? raw.lastUsedAt : '',
+  };
+}
+
+function normalizePoolClient(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const token = typeof raw.token === 'string' ? raw.token.trim() : '';
+  if (!token) return null;
+  return {
+    id: typeof raw.id === 'string' && raw.id.trim() ? raw.id.trim() : `c_${crypto.randomBytes(6).toString('hex')}`,
+    name: typeof raw.name === 'string' && raw.name.trim() ? raw.name.trim().slice(0, 48) : '未命名成员',
+    token,
+    enabled: raw.enabled !== false,
+    requestCount: Math.max(0, Number(raw.requestCount) || 0),
+    successCount: Math.max(0, Number(raw.successCount) || 0),
+    errorCount: Math.max(0, Number(raw.errorCount) || 0),
+    lastUsedAt: typeof raw.lastUsedAt === 'string' ? raw.lastUsedAt : '',
+  };
+}
+
+function loadPoolState() {
+  try {
+    if (!fs.existsSync(config.poolFilePath)) {
+      return createDefaultPoolState();
+    }
+    const raw = JSON.parse(fs.readFileSync(config.poolFilePath, 'utf8'));
+    const strategy = POOL_STRATEGIES.has(raw?.strategy) ? raw.strategy : 'round_robin';
+    const keys = Array.isArray(raw?.keys) ? raw.keys.map(normalizePoolKey).filter(Boolean) : [];
+    const clients = Array.isArray(raw?.clients) ? raw.clients.map(normalizePoolClient).filter(Boolean) : [];
+    return { strategy, keys, clients };
+  } catch (err) {
+    console.warn(`[WARN] 读取中转池配置失败，使用空池: ${err.message}`);
+    return createDefaultPoolState();
+  }
+}
+
+let poolState = loadPoolState();
+
+function savePoolState() {
+  writeFileAtomic(config.poolFilePath, `${JSON.stringify(poolState, null, 2)}\n`);
+}
+
+function recoverExpiredCooldowns() {
+  const now = Date.now();
+  let changed = false;
+  for (const k of poolState.keys) {
+    if (k.status === 'cooldown' && k.cooldownUntil > 0 && k.cooldownUntil <= now) {
+      k.status = 'healthy';
+      k.cooldownUntil = 0;
+      k.lastError = '';
+      changed = true;
+    }
+  }
+  if (changed) {
+    try {
+      savePoolState();
+    } catch {
+      // ignore
+    }
+  }
+}
+
+function getPoolSummary() {
+  recoverExpiredCooldowns();
+  const totalKeys = poolState.keys.length;
+  const healthyKeys = poolState.keys.filter((k) => k.enabled && k.status === 'healthy').length;
+  const enabledClients = poolState.clients.filter((c) => c.enabled).length;
+  return {
+    strategy: poolState.strategy,
+    totalKeys,
+    healthyKeys,
+    totalClients: poolState.clients.length,
+    enabledClients,
+  };
+}
+
+function getPublicPoolState() {
+  recoverExpiredCooldowns();
+  const now = Date.now();
+  return {
+    strategy: poolState.strategy,
+    legacyKeyConfigured: Boolean(config.ai4sApiKey),
+    legacyTokenConfigured: Boolean(config.bridgeToken),
+    keys: poolState.keys.map((k) => ({
+      id: k.id,
+      name: k.name,
+      apiKeyMasked: maskSecret(k.apiKey),
+      enabled: k.enabled,
+      status: k.status,
+      cooldownRemainingSec:
+        k.status === 'cooldown' && k.cooldownUntil > now
+          ? Math.ceil((k.cooldownUntil - now) / 1000)
+          : 0,
+      lastError: k.lastError,
+      successCount: k.successCount,
+      errorCount: k.errorCount,
+      lastUsedAt: k.lastUsedAt,
+    })),
+    clients: poolState.clients.map((c) => ({
+      id: c.id,
+      name: c.name,
+      tokenMasked: maskSecret(c.token),
+      enabled: c.enabled,
+      requestCount: c.requestCount,
+      successCount: c.successCount,
+      errorCount: c.errorCount,
+      lastUsedAt: c.lastUsedAt,
+    })),
+  };
+}
+
+function authenticateBridgeClient(presentedToken) {
+  if (!presentedToken) return null;
+  for (const c of poolState.clients) {
+    if (c.enabled && safeTokenEqual(presentedToken, c.token)) {
+      return { type: 'pool', name: c.name, client: c };
+    }
+  }
+  if (config.bridgeToken && safeTokenEqual(presentedToken, config.bridgeToken)) {
+    return { type: 'legacy', name: '默认Token', client: null };
+  }
+  return null;
+}
+
+function getCandidateKeys() {
+  recoverExpiredCooldowns();
+  const healthy = poolState.keys.filter(
+    (k) => k.enabled && k.status === 'healthy' && quotaGuard.isKeyAllowed(k.id)
+  );
+  if (healthy.length > 0) {
+    if (poolState.strategy === 'round_robin' && healthy.length > 1) {
+      const start = roundRobinCursor % healthy.length;
+      roundRobinCursor = (roundRobinCursor + 1) % healthy.length;
+      return [...healthy.slice(start), ...healthy.slice(0, start)];
+    }
+    return healthy;
+  }
+  if (poolState.keys.length === 0 && config.ai4sApiKey && quotaGuard.isKeyAllowed('__legacy__')) {
+    return [{
+      id: '__legacy__',
+      name: '默认Key(.env)',
+      apiKey: config.ai4sApiKey,
+      isLegacy: true,
+    }];
+  }
+  return [];
+}
+
+function getAnyActiveApiKey() {
+  recoverExpiredCooldowns();
+  const healthy = poolState.keys.find((k) => k.enabled && k.status === 'healthy');
+  if (healthy) return healthy.apiKey;
+  const enabled = poolState.keys.find((k) => k.enabled);
+  if (enabled) return enabled.apiKey;
+  return config.ai4sApiKey || '';
+}
+
+function getAnyActiveBridgeToken() {
+  if (config.bridgeToken) return config.bridgeToken;
+  const enabledClient = poolState.clients.find((c) => c.enabled);
+  return enabledClient ? enabledClient.token : '';
+}
+
+function markKeyFailure(candidate, statusCode, message) {
+  if (!candidate || candidate.isLegacy) return;
+  candidate.errorCount += 1;
+  candidate.lastUsedAt = formatTimestamp();
+  candidate.lastError = message || `HTTP ${statusCode}`;
+  if (statusCode === 429) {
+    candidate.status = 'cooldown';
+    candidate.cooldownUntil = Date.now() + 5 * 60 * 1000;
+  } else if (statusCode === 402) {
+    candidate.status = 'cooldown';
+    candidate.cooldownUntil = Date.now() + 30 * 60 * 1000;
+  } else if (statusCode === 401 || statusCode === 403) {
+    candidate.status = 'invalid';
+    candidate.cooldownUntil = 0;
+  } else if (statusCode >= 500 || statusCode === 0) {
+    candidate.status = 'cooldown';
+    candidate.cooldownUntil = Date.now() + 60 * 1000;
+  }
+}
+
+function isRetryableUpstreamStatus(statusCode) {
+  return statusCode === 429 || statusCode === 402 || statusCode === 401 || statusCode === 403 || statusCode >= 500;
+}
+
+const quotaGuard = createQuotaGuard({
+  filePath: config.quotaFilePath,
+  getUpstreamBaseUrl: () => config.upstreamBaseUrl,
+  getApiKey: () => getAnyActiveApiKey(),
+  getPoolKeys: () =>
+    poolState.keys
+      .filter((k) => k.enabled)
+      .map((k) => ({ id: k.id, name: k.name, apiKey: k.apiKey })),
+  getCookie: () => getActiveWebvpnCookie(),
+  onStateChange: () => broadcastStatus(),
+  onShutdown: (reason) => {
+    console.error(`[QuotaGuard] ${reason}，正在优雅退出桥接服务...`);
+    shutdown();
+  },
+});
+
+function extractUsageObject(obj) {
+  const u = obj?.usage || obj?.response?.usage;
+  if (!u || typeof u !== 'object') return null;
+  const inTok = Number(u.prompt_tokens ?? u.input_tokens ?? 0) || 0;
+  const outTok = Number(u.completion_tokens ?? u.output_tokens ?? 0) || 0;
+  const totTok = Number(u.total_tokens ?? 0) || (inTok + outTok);
+  if (totTok <= 0 && inTok <= 0 && outTok <= 0) return null;
+  return { inputTokens: inTok, outputTokens: outTok, totalTokens: totTok };
+}
+
 // ---------------- 转发桥核心服务 ----------------
 
 function extractBridgeAuthToken(req, pathname) {
@@ -557,9 +830,10 @@ async function handleBridgeRequest(req, res) {
     return sendJson(res, 404, { error: { type: 'not_found', message: 'Not Found' } });
   }
 
-  // 3. Bearer Token 鉴权
+  // 3. Bearer Token 鉴权（优先匹配中转池独立Token，兼容全局 BRIDGE_TOKEN）
   const presentedToken = extractBridgeAuthToken(req, pathname);
-  if (!safeTokenEqual(presentedToken, config.bridgeToken)) {
+  const authClient = authenticateBridgeClient(presentedToken);
+  if (!authClient) {
     const durationMs = Date.now() - started;
     metrics.totalRequests += 1;
     metrics.errorRequests += 1;
@@ -579,7 +853,7 @@ async function handleBridgeRequest(req, res) {
     const durationMs = Date.now() - started;
     metrics.totalRequests += 1;
     metrics.errorRequests += 1;
-    emitLog({ method, path: pathname, model: '-', status, durationMs });
+    emitLog({ method, path: pathname, model: '-', status, durationMs, clientName: authClient.name });
     broadcastStatus();
     return sendJson(res, status, { error: { type: 'bad_request', message: err.message } });
   }
@@ -594,21 +868,53 @@ async function handleBridgeRequest(req, res) {
     model = '-';
   }
 
-  if (!config.ai4sApiKey) {
+  const quotaCheck = quotaGuard.checkBeforeRequest();
+  if (!quotaCheck.allowed) {
     const durationMs = Date.now() - started;
     metrics.totalRequests += 1;
     metrics.errorRequests += 1;
-    emitLog({ method, path: pathname, model, status: 503, durationMs });
+    emitLog({ method, path: pathname, model, status: 429, durationMs, clientName: authClient.name });
     broadcastStatus();
-    return sendJson(res, 503, {
+    return sendJson(res, 429, {
       error: {
-        type: 'not_configured',
-        message: '尚未配置AI4S_API_KEY，请在本地控制台或.env中填写',
+        type: 'quota_exceeded',
+        message: quotaCheck.reason || '已达到额度上限，转发桥已自动熔断',
       },
     });
   }
 
-  // 5. 构造上游请求
+  const candidates = getCandidateKeys();
+  if (candidates.length === 0) {
+    const durationMs = Date.now() - started;
+    metrics.totalRequests += 1;
+    metrics.errorRequests += 1;
+    const anyHealthyButQuotaTripped =
+      poolState.keys.some((k) => k.enabled && k.status === 'healthy' && !quotaGuard.isKeyAllowed(k.id)) ||
+      (poolState.keys.length === 0 && config.ai4sApiKey && !quotaGuard.isKeyAllowed('__legacy__'));
+    if (anyHealthyButQuotaTripped) {
+      emitLog({ method, path: pathname, model, status: 429, durationMs, clientName: authClient.name });
+      broadcastStatus();
+      return sendJson(res, 429, {
+        error: {
+          type: 'quota_exceeded',
+          message: '所有可用API Key均已达到额度上限并熔断，请检查控制台',
+        },
+      });
+    }
+    const msg = poolState.keys.length > 0
+      ? '中转池内暂无可用API Key（均已禁用、冷却中或已失效），请检查控制台'
+      : '尚未配置AI4S_API_KEY或中转池Key，请在本地控制台或.env中填写';
+    emitLog({ method, path: pathname, model, status: 503, durationMs, clientName: authClient.name });
+    broadcastStatus();
+    return sendJson(res, 503, {
+      error: {
+        type: 'no_available_key',
+        message: msg,
+      },
+    });
+  }
+
+  // 5. 构造上游请求基础信息
   let targetUrl;
   try {
     targetUrl = new URL(`${config.upstreamBaseUrl}${pathname}${reqUrl.search}`);
@@ -616,14 +922,14 @@ async function handleBridgeRequest(req, res) {
     const durationMs = Date.now() - started;
     metrics.totalRequests += 1;
     metrics.errorRequests += 1;
-    emitLog({ method, path: pathname, model, status: 502, durationMs });
+    emitLog({ method, path: pathname, model, status: 502, durationMs, clientName: authClient.name });
     broadcastStatus();
     return sendJson(res, 502, {
       error: { type: 'invalid_upstream', message: 'Invalid UPSTREAM_BASE_URL' },
     });
   }
 
-  const outHeaders = {};
+  const baseHeaders = {};
   for (const [k, v] of Object.entries(req.headers)) {
     const lower = k.toLowerCase();
     if (
@@ -637,134 +943,304 @@ async function handleBridgeRequest(req, res) {
     ) {
       continue;
     }
-    if (v !== undefined) outHeaders[lower] = v;
+    if (v !== undefined) baseHeaders[lower] = v;
   }
 
-  outHeaders.host = targetUrl.host;
-  outHeaders.authorization = `Bearer ${config.ai4sApiKey}`;
-  outHeaders['accept-encoding'] = 'identity';
-  outHeaders['content-length'] = String(rawBody.length);
+  baseHeaders.host = targetUrl.host;
+  baseHeaders['accept-encoding'] = 'identity';
+  baseHeaders['content-length'] = String(rawBody.length);
 
   const webvpnCookie = getActiveWebvpnCookie();
   if (webvpnCookie) {
-    outHeaders.cookie = webvpnCookie;
+    baseHeaders.cookie = webvpnCookie;
   }
 
   const clientMod = targetUrl.protocol === 'https:' ? https : http;
   let finished = false;
+  let clientClosed = false;
+  let activeUpstreamReq = null;
 
-  const finalizeMetric = (status) => {
+  const finalizeMetric = (status, keyName = '') => {
     if (finished) return;
     finished = true;
     const durationMs = Date.now() - started;
     metrics.totalRequests += 1;
     metrics.totalLatencyMs += durationMs;
-    if (status >= 200 && status < 400) {
+    const isOk = status >= 200 && status < 400;
+    if (isOk) {
       metrics.successRequests += 1;
     } else {
       metrics.errorRequests += 1;
     }
-    emitLog({ method, path: pathname, model, status, durationMs });
+    if (authClient.client) {
+      authClient.client.requestCount += 1;
+      authClient.client.lastUsedAt = formatTimestamp();
+      if (isOk) {
+        authClient.client.successCount += 1;
+      } else {
+        authClient.client.errorCount += 1;
+      }
+      try {
+        savePoolState();
+      } catch {
+        // ignore
+      }
+    }
+    emitLog({
+      method,
+      path: pathname,
+      model,
+      status,
+      durationMs,
+      clientName: authClient.name,
+      keyName,
+    });
     broadcastStatus();
   };
-
-  const upstreamReq = clientMod.request(
-    targetUrl,
-    {
-      method: 'POST',
-      headers: outHeaders,
-      timeout: config.upstreamTimeoutMs,
-    },
-    (upstreamRes) => {
-      const upstreamStatus = upstreamRes.statusCode || 502;
-      const upstreamCt = String(upstreamRes.headers['content-type'] || '').toLowerCase();
-
-      // 拦截 WebVPN 重定向或 HTML 登录页，防止向客户端吐登录页 HTML
-      const isRedirect = upstreamStatus >= 300 && upstreamStatus < 400;
-      const isHtmlLogin = upstreamCt.includes('text/html');
-      if (isRedirect || isHtmlLogin) {
-        upstreamRes.destroy();
-        webvpnState.status = 'expired';
-        webvpnState.lastCheckedAt = formatTimestamp();
-        webvpnState.lastHttpStatus = upstreamStatus;
-        webvpnState.lastMessage = isRedirect
-          ? `上游返回重定向 (${upstreamStatus})，WebVPN 会话可能已过期`
-          : `上游返回 HTML 页面 (${upstreamStatus})，WebVPN 会话可能已过期`;
-        finalizeMetric(502);
-        return sendJson(res, 502, {
-          error: {
-            type: 'webvpn_session_expired',
-            message: 'WebVPN会话已过期或被网关拦截，请在本地控制台更新Cookie',
-          },
-        });
-      }
-
-      const respHeaders = {};
-      for (const [k, v] of Object.entries(upstreamRes.headers)) {
-        const lower = k.toLowerCase();
-        if (HOP_BY_HOP_HEADERS.has(lower)) continue;
-        if (v !== undefined) respHeaders[k] = v;
-      }
-
-      if (upstreamCt.includes('text/event-stream')) {
-        respHeaders['cache-control'] = 'no-cache';
-        respHeaders['x-accel-buffering'] = 'no';
-      }
-
-      res.writeHead(upstreamStatus, respHeaders);
-      if (typeof res.flushHeaders === 'function') res.flushHeaders();
-
-      if (pathname === '/v1/responses' && upstreamCt.includes('text/event-stream')) {
-        pipeResponsesWithTailRepair(upstreamRes, res, model, () => finalizeMetric(upstreamStatus), () => {
-          finalizeMetric(502);
-          if (!res.writableEnded) res.end();
-        });
-        return;
-      }
-
-      upstreamRes.pipe(res);
-
-      upstreamRes.on('end', () => {
-        finalizeMetric(upstreamStatus);
-      });
-
-      upstreamRes.on('error', () => {
-        finalizeMetric(502);
-        if (!res.writableEnded) res.end();
-      });
-    }
-  );
 
   // 注意：Node.js 中 req.on('close') 在读取完请求体后会触发，必须监听 res.on('close') 检测下游真实断开
   res.on('close', () => {
     if (!res.writableEnded) {
-      upstreamReq.destroy();
+      clientClosed = true;
+      if (activeUpstreamReq) activeUpstreamReq.destroy();
       finalizeMetric(499);
     }
   });
 
-  upstreamReq.on('timeout', () => {
-    upstreamReq.destroy(Object.assign(new Error('Upstream request timeout'), { code: 'ETIMEDOUT' }));
-  });
+  const attemptCandidate = (candidate, hasNext) => {
+    return new Promise((resolveAttempt) => {
+      if (clientClosed) return resolveAttempt({ done: true });
 
-  upstreamReq.on('error', (err) => {
-    const isTimeout = err.code === 'ETIMEDOUT';
-    finalizeMetric(502);
-    if (!res.headersSent) {
-      sendJson(res, 502, {
-        error: {
-          type: isTimeout ? 'upstream_timeout' : 'upstream_error',
-          message: isTimeout
-            ? `上游请求超时 (${Math.round(config.upstreamTimeoutMs / 1000)}s)`
-            : `上游连接失败 (${err.code || 'ERROR'})`,
+      const outHeaders = {
+        ...baseHeaders,
+        authorization: `Bearer ${candidate.apiKey}`,
+      };
+
+      let settled = false;
+      const finishAttempt = (outcome) => {
+        if (settled) return;
+        settled = true;
+        resolveAttempt(outcome);
+      };
+
+      const upstreamReq = clientMod.request(
+        targetUrl,
+        {
+          method: 'POST',
+          headers: outHeaders,
+          timeout: config.upstreamTimeoutMs,
         },
-      });
-    } else if (!res.writableEnded) {
-      res.end();
-    }
-  });
+        (upstreamRes) => {
+          const upstreamStatus = upstreamRes.statusCode || 502;
+          const upstreamCt = String(upstreamRes.headers['content-type'] || '').toLowerCase();
 
-  upstreamReq.end(rawBody);
+          // 拦截 WebVPN 重定向或 HTML 登录页，属于网关问题，不惩罚池中 Key
+          const isRedirect = upstreamStatus >= 300 && upstreamStatus < 400;
+          const isHtmlLogin = upstreamCt.includes('text/html');
+          if (isRedirect || isHtmlLogin) {
+            upstreamRes.destroy();
+            webvpnState.status = 'expired';
+            webvpnState.lastCheckedAt = formatTimestamp();
+            webvpnState.lastHttpStatus = upstreamStatus;
+            webvpnState.lastMessage = isRedirect
+              ? `上游返回重定向 (${upstreamStatus})，WebVPN 会话可能已过期`
+              : `上游返回 HTML 页面 (${upstreamStatus})，WebVPN 会话可能已过期`;
+            finalizeMetric(502, candidate.name);
+            sendJson(res, 502, {
+              error: {
+                type: 'webvpn_session_expired',
+                message: 'WebVPN会话已过期或被网关拦截，请在本地控制台更新Cookie',
+              },
+            });
+            return finishAttempt({ done: true });
+          }
+
+          // 若命中可重试状态码（429/402/401/403/5xx），先标记该 Key 状态；若有下一个候选则无缝切换
+          if (isRetryableUpstreamStatus(upstreamStatus)) {
+            markKeyFailure(candidate, upstreamStatus, `HTTP ${upstreamStatus}`);
+            try {
+              savePoolState();
+            } catch {
+              // ignore
+            }
+            if (hasNext) {
+              upstreamRes.destroy();
+              return finishAttempt({ done: false });
+            }
+          }
+
+          // 非重试或已是最后一个候选：将响应透传回客户端
+          if (!candidate.isLegacy && upstreamStatus >= 200 && upstreamStatus < 400) {
+            candidate.successCount += 1;
+            candidate.lastUsedAt = formatTimestamp();
+            candidate.lastError = '';
+            try {
+              savePoolState();
+            } catch {
+              // ignore
+            }
+          }
+
+          const respHeaders = {};
+          for (const [k, v] of Object.entries(upstreamRes.headers)) {
+            const lower = k.toLowerCase();
+            if (HOP_BY_HOP_HEADERS.has(lower)) continue;
+            if (v !== undefined) respHeaders[k] = v;
+          }
+
+          if (upstreamCt.includes('text/event-stream')) {
+            respHeaders['cache-control'] = 'no-cache';
+            respHeaders['x-accel-buffering'] = 'no';
+          }
+
+          res.writeHead(upstreamStatus, respHeaders);
+          if (typeof res.flushHeaders === 'function') res.flushHeaders();
+
+          if (pathname === '/v1/responses' && upstreamCt.includes('text/event-stream')) {
+            pipeResponsesWithTailRepair(
+              upstreamRes,
+              res,
+              model,
+              (usageInfo) => {
+                if (upstreamStatus >= 200 && upstreamStatus < 400 && usageInfo) {
+                  quotaGuard.recordUsage({
+                    ...usageInfo,
+                    keyId: candidate.id,
+                    keyName: candidate.name,
+                  });
+                }
+                finalizeMetric(upstreamStatus, candidate.name);
+                finishAttempt({ done: true });
+              },
+              () => {
+                finalizeMetric(502, candidate.name);
+                if (!res.writableEnded) res.end();
+                finishAttempt({ done: true });
+              }
+            );
+            return;
+          }
+
+          const isSseResp = upstreamCt.includes('text/event-stream');
+          let respBytes = 0;
+          let sseLineBuf = '';
+          let capturedUsage = null;
+          const jsonChunks = [];
+          let jsonBytes = 0;
+
+          upstreamRes.on('data', (chunk) => {
+            respBytes += chunk.length;
+            if (isSseResp) {
+              sseLineBuf += chunk.toString('utf8');
+              const lines = sseLineBuf.split(/\r?\n/);
+              sseLineBuf = lines.pop() ?? '';
+              for (const line of lines) {
+                if (line.startsWith('data:') && line.includes('"usage"')) {
+                  try {
+                    const parsed = JSON.parse(line.slice(5).trim());
+                    const u = extractUsageObject(parsed);
+                    if (u) capturedUsage = u;
+                  } catch {
+                    // ignore partial/invalid sse json
+                  }
+                }
+              }
+            } else if (jsonBytes + chunk.length <= 2 * 1024 * 1024) {
+              jsonChunks.push(chunk);
+              jsonBytes += chunk.length;
+            }
+          });
+
+          upstreamRes.pipe(res);
+
+          upstreamRes.on('end', () => {
+            if (upstreamStatus >= 200 && upstreamStatus < 400) {
+              if (isSseResp && sseLineBuf.startsWith('data:') && sseLineBuf.includes('"usage"')) {
+                try {
+                  const parsed = JSON.parse(sseLineBuf.slice(5).trim());
+                  const u = extractUsageObject(parsed);
+                  if (u) capturedUsage = u;
+                } catch {
+                  // ignore
+                }
+              } else if (!isSseResp && jsonChunks.length > 0) {
+                try {
+                  const parsed = JSON.parse(Buffer.concat(jsonChunks).toString('utf8'));
+                  const u = extractUsageObject(parsed);
+                  if (u) capturedUsage = u;
+                } catch {
+                  // ignore
+                }
+              }
+              if (capturedUsage) {
+                quotaGuard.recordUsage({
+                  ...capturedUsage,
+                  keyId: candidate.id,
+                  keyName: candidate.name,
+                });
+              } else if (respBytes > 0) {
+                quotaGuard.recordUsage({
+                  totalTokens: Math.max(1, Math.round(respBytes / 4)),
+                  keyId: candidate.id,
+                  keyName: candidate.name,
+                });
+              }
+            }
+            finalizeMetric(upstreamStatus, candidate.name);
+            finishAttempt({ done: true });
+          });
+
+          upstreamRes.on('error', () => {
+            finalizeMetric(502, candidate.name);
+            if (!res.writableEnded) res.end();
+            finishAttempt({ done: true });
+          });
+        }
+      );
+
+      activeUpstreamReq = upstreamReq;
+
+      upstreamReq.on('timeout', () => {
+        upstreamReq.destroy(Object.assign(new Error('Upstream request timeout'), { code: 'ETIMEDOUT' }));
+      });
+
+      upstreamReq.on('error', (err) => {
+        if (clientClosed) return finishAttempt({ done: true });
+        const isTimeout = err.code === 'ETIMEDOUT';
+        if (!res.headersSent) {
+          markKeyFailure(candidate, 0, isTimeout ? '请求超时' : `连接失败(${err.code || 'ERROR'})`);
+          try {
+            savePoolState();
+          } catch {
+            // ignore
+          }
+          if (hasNext) {
+            return finishAttempt({ done: false });
+          }
+          finalizeMetric(502, candidate.name);
+          sendJson(res, 502, {
+            error: {
+              type: isTimeout ? 'upstream_timeout' : 'upstream_error',
+              message: isTimeout
+                ? `上游请求超时 (${Math.round(config.upstreamTimeoutMs / 1000)}s)`
+                : `上游连接失败 (${err.code || 'ERROR'})`,
+            },
+          });
+          return finishAttempt({ done: true });
+        }
+        finalizeMetric(502, candidate.name);
+        if (!res.writableEnded) res.end();
+        return finishAttempt({ done: true });
+      });
+
+      upstreamReq.end(rawBody);
+    });
+  };
+
+  for (let i = 0; i < candidates.length; i += 1) {
+    const outcome = await attemptCandidate(candidates[i], i < candidates.length - 1);
+    if (outcome.done || clientClosed) break;
+  }
 }
 
 function pipeResponsesWithTailRepair(upstreamRes, res, fallbackModel, onDone, onErr) {
@@ -774,6 +1250,8 @@ function pipeResponsesWithTailRepair(upstreamRes, res, fallbackModel, onDone, on
   const completedItems = [];
   let sawValidCompleted = false;
   let brokenCompletedTail = '';
+  let capturedUsage = null;
+  let totalRespBytes = 0;
 
   const parseDataJson = (frame) => {
     const dataLines = frame
@@ -800,6 +1278,8 @@ function pipeResponsesWithTailRepair(upstreamRes, res, fallbackModel, onDone, on
     if (isCompletedEvent) {
       if (parsed && typeof parsed === 'object') {
         sawValidCompleted = true;
+        const u = extractUsageObject(parsed);
+        if (u) capturedUsage = u;
         if (!res.writableEnded) res.write(`${frame}\n\n`);
       } else {
         brokenCompletedTail += `\n${frame}`;
@@ -819,12 +1299,15 @@ function pipeResponsesWithTailRepair(upstreamRes, res, fallbackModel, onDone, on
       if (parsed.type === 'response.output_item.done' && parsed.item) {
         completedItems.push(parsed.item);
       }
+      const u = extractUsageObject(parsed);
+      if (u) capturedUsage = u;
     }
 
     if (!res.writableEnded) res.write(`${frame}\n\n`);
   };
 
   upstreamRes.on('data', (chunk) => {
+    totalRespBytes += chunk.length;
     frameBuf += chunk.toString('utf8');
     const parts = frameBuf.split(/\r?\n\r?\n/);
     frameBuf = parts.pop() ?? '';
@@ -867,10 +1350,16 @@ function pipeResponsesWithTailRepair(upstreamRes, res, fallbackModel, onDone, on
       if (!res.writableEnded) {
         res.write(`event: response.completed\ndata: ${JSON.stringify(synthesized)}\n\n`);
       }
+      if (!capturedUsage && totalTokens > 0) {
+        capturedUsage = { inputTokens, outputTokens, totalTokens };
+      }
     }
 
     if (!res.writableEnded) res.end();
-    onDone();
+    onDone(
+      capturedUsage ||
+        (totalRespBytes > 0 ? { totalTokens: Math.max(1, Math.round(totalRespBytes / 4)) } : null)
+    );
   });
 
   upstreamRes.on('error', () => {
@@ -1012,6 +1501,8 @@ function getPublicStatus() {
       avgLatencyMs,
     },
     clash: getClashRulesStatus(),
+    poolSummary: getPoolSummary(),
+    quota: quotaGuard.getPublicState(),
   };
 }
 
@@ -1078,12 +1569,13 @@ async function runAcceptanceTest(type, model = 'Qwen3.8-Flash', message = '你�
 
   try {
     if (type === 'direct') {
-      if (!config.ai4sApiKey) {
-        return { type, ok: false, status: 0, durationMs: 0, detail: '未配置 AI4S_API_KEY' };
+      const apiKey = getAnyActiveApiKey();
+      if (!apiKey) {
+        return { type, ok: false, status: 0, durationMs: 0, detail: '未配置 AI4S_API_KEY 或中转池 Key' };
       }
       const headers = {
         'Content-Type': 'application/json',
-        Authorization: `Bearer ${config.ai4sApiKey}`,
+        Authorization: `Bearer ${apiKey}`,
         'Accept-Encoding': 'identity',
       };
       const cookie = getActiveWebvpnCookie();
@@ -1107,11 +1599,12 @@ async function runAcceptanceTest(type, model = 'Qwen3.8-Flash', message = '你�
     }
 
     if (type === 'bridge') {
+      const bridgeTok = getAnyActiveBridgeToken();
       const r = await requestLocalJson({
         url: `${bridgeUrl}/v1/chat/completions`,
         headers: {
           'Content-Type': 'application/json',
-          Authorization: `Bearer ${config.bridgeToken}`,
+          Authorization: `Bearer ${bridgeTok}`,
         },
         body: payload,
         timeout: 60000,
@@ -1205,7 +1698,7 @@ async function handleAdminStreamTest(req, res) {
       timeout: 60000,
       headers: {
         'Content-Type': 'application/json',
-        Authorization: `Bearer ${config.bridgeToken}`,
+        Authorization: `Bearer ${getAnyActiveBridgeToken()}`,
         'Accept-Encoding': 'identity',
         'Content-Length': String(Buffer.byteLength(payload)),
       },
@@ -1324,7 +1817,7 @@ async function runBenchmarkTest({
         timeout: Math.min(config.upstreamTimeoutMs, 120000),
         headers: {
           'Content-Type': 'application/json',
-          Authorization: `Bearer ${config.bridgeToken}`,
+          Authorization: `Bearer ${getAnyActiveBridgeToken()}`,
           'Accept-Encoding': 'identity',
           'Content-Length': String(Buffer.byteLength(payload)),
         },
@@ -1528,6 +2021,247 @@ async function handleAdminRequest(req, res) {
     return sendJson(res, 200, getClashRulesStatus());
   }
 
+  if (method === 'GET' && pathname === '/api/pool') {
+    return sendJson(res, 200, getPublicPoolState());
+  }
+
+  if (method === 'GET' && pathname === '/api/quota') {
+    return sendJson(res, 200, quotaGuard.getPublicState());
+  }
+
+  if (method === 'POST' && pathname === '/api/quota/config') {
+    try {
+      const raw = await readRawBody(req, 65536);
+      const body = raw.length > 0 ? JSON.parse(raw.toString('utf8')) : {};
+      const state = quotaGuard.updateConfig(body);
+      return sendJson(res, 200, { ok: true, quota: state });
+    } catch (err) {
+      return sendJson(res, 400, { ok: false, error: err.message });
+    }
+  }
+
+  if (method === 'POST' && pathname === '/api/quota/check') {
+    const result = await quotaGuard.checkUpstreamBalance();
+    return sendJson(res, 200, { ...result, quota: result.state });
+  }
+
+  if (method === 'POST' && pathname === '/api/quota/reset') {
+    try {
+      const raw = await readRawBody(req, 65536);
+      const body = raw.length > 0 ? JSON.parse(raw.toString('utf8')) : {};
+      const state = quotaGuard.resetUsage({ untrip: body.untrip !== false });
+      return sendJson(res, 200, { ok: true, quota: state });
+    } catch (err) {
+      return sendJson(res, 400, { ok: false, error: err.message });
+    }
+  }
+
+  if (method === 'POST' && pathname === '/api/quota/trip') {
+    try {
+      const raw = await readRawBody(req, 65536);
+      const body = raw.length > 0 ? JSON.parse(raw.toString('utf8')) : {};
+      const state = quotaGuard.setTripped(Boolean(body.tripped), body.reason || '');
+      return sendJson(res, 200, { ok: true, quota: state });
+    } catch (err) {
+      return sendJson(res, 400, { ok: false, error: err.message });
+    }
+  }
+
+  if (method === 'POST' && pathname === '/api/pool/strategy') {
+    try {
+      const raw = await readRawBody(req, 65536);
+      const body = raw.length > 0 ? JSON.parse(raw.toString('utf8')) : {};
+      if (!POOL_STRATEGIES.has(body.strategy)) {
+        return sendJson(res, 400, { ok: false, error: '无效的调度策略，仅支持 round_robin 或 failover' });
+      }
+      poolState.strategy = body.strategy;
+      savePoolState();
+      broadcastStatus();
+      return sendJson(res, 200, { ok: true, pool: getPublicPoolState() });
+    } catch (err) {
+      return sendJson(res, 400, { ok: false, error: err.message });
+    }
+  }
+
+  if (method === 'POST' && pathname === '/api/pool/keys') {
+    try {
+      const raw = await readRawBody(req, 65536);
+      const body = raw.length > 0 ? JSON.parse(raw.toString('utf8')) : {};
+      const apiKey = typeof body.apiKey === 'string' ? body.apiKey.trim() : '';
+      if (!apiKey) {
+        return sendJson(res, 400, { ok: false, error: 'API Key 不能为空' });
+      }
+      const entry = normalizePoolKey({
+        name: body.name || `Key-${poolState.keys.length + 1}`,
+        apiKey,
+        enabled: true,
+        status: 'healthy',
+      });
+      poolState.keys.push(entry);
+      savePoolState();
+      broadcastStatus();
+      return sendJson(res, 200, { ok: true, pool: getPublicPoolState() });
+    } catch (err) {
+      return sendJson(res, 400, { ok: false, error: err.message });
+    }
+  }
+
+  if (method === 'POST' && pathname === '/api/pool/keys/toggle') {
+    try {
+      const raw = await readRawBody(req, 65536);
+      const body = raw.length > 0 ? JSON.parse(raw.toString('utf8')) : {};
+      const item = poolState.keys.find((k) => k.id === body.id);
+      if (!item) return sendJson(res, 404, { ok: false, error: '未找到指定 Key' });
+      item.enabled = body.enabled !== undefined ? Boolean(body.enabled) : !item.enabled;
+      savePoolState();
+      broadcastStatus();
+      return sendJson(res, 200, { ok: true, pool: getPublicPoolState() });
+    } catch (err) {
+      return sendJson(res, 400, { ok: false, error: err.message });
+    }
+  }
+
+  if (method === 'POST' && pathname === '/api/pool/keys/reset') {
+    try {
+      const raw = await readRawBody(req, 65536);
+      const body = raw.length > 0 ? JSON.parse(raw.toString('utf8')) : {};
+      const item = poolState.keys.find((k) => k.id === body.id);
+      if (!item) return sendJson(res, 404, { ok: false, error: '未找到指定 Key' });
+      item.status = 'healthy';
+      item.cooldownUntil = 0;
+      item.lastError = '';
+      savePoolState();
+      broadcastStatus();
+      return sendJson(res, 200, { ok: true, pool: getPublicPoolState() });
+    } catch (err) {
+      return sendJson(res, 400, { ok: false, error: err.message });
+    }
+  }
+
+  if (method === 'POST' && pathname === '/api/pool/keys/delete') {
+    try {
+      const raw = await readRawBody(req, 65536);
+      const body = raw.length > 0 ? JSON.parse(raw.toString('utf8')) : {};
+      const before = poolState.keys.length;
+      poolState.keys = poolState.keys.filter((k) => k.id !== body.id);
+      if (poolState.keys.length === before) return sendJson(res, 404, { ok: false, error: '未找到指定 Key' });
+      savePoolState();
+      broadcastStatus();
+      return sendJson(res, 200, { ok: true, pool: getPublicPoolState() });
+    } catch (err) {
+      return sendJson(res, 400, { ok: false, error: err.message });
+    }
+  }
+
+  if (method === 'POST' && pathname === '/api/pool/keys/test') {
+    try {
+      const raw = await readRawBody(req, 65536);
+      const body = raw.length > 0 ? JSON.parse(raw.toString('utf8')) : {};
+      const item = poolState.keys.find((k) => k.id === body.id);
+      if (!item) return sendJson(res, 404, { ok: false, error: '未找到指定 Key' });
+      const started = Date.now();
+      const headers = {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${item.apiKey}`,
+        'Accept-Encoding': 'identity',
+      };
+      const cookie = getActiveWebvpnCookie();
+      if (cookie) headers.Cookie = cookie;
+      const r = await requestLocalJson({
+        url: `${config.upstreamBaseUrl}/v1/chat/completions`,
+        headers,
+        body: JSON.stringify({
+          model: sanitizeModelName(body.model || 'Qwen3.8-Flash'),
+          messages: [{ role: 'user', content: 'hi' }],
+          stream: false,
+          max_tokens: 16,
+        }),
+        timeout: 30000,
+      });
+      const ct = String(r.headers['content-type'] || '').toLowerCase();
+      const isWebvpnHtml = (r.status >= 300 && r.status < 400) || ct.includes('text/html');
+      const ok = r.status >= 200 && r.status < 300 && !isWebvpnHtml;
+      if (ok) {
+        item.status = 'healthy';
+        item.cooldownUntil = 0;
+        item.lastError = '';
+        savePoolState();
+        broadcastStatus();
+      } else if (!isWebvpnHtml && isRetryableUpstreamStatus(r.status)) {
+        markKeyFailure(item, r.status, `测试 HTTP ${r.status}`);
+        savePoolState();
+        broadcastStatus();
+      }
+      return sendJson(res, 200, {
+        ok,
+        status: r.status,
+        latencyMs: Date.now() - started,
+        message: isWebvpnHtml ? 'WebVPN会话已过期或被拦截' : extractReplyPreview(r.text),
+        pool: getPublicPoolState(),
+      });
+    } catch (err) {
+      return sendJson(res, 200, {
+        ok: false,
+        status: 502,
+        latencyMs: 0,
+        message: err.message,
+        pool: getPublicPoolState(),
+      });
+    }
+  }
+
+  if (method === 'POST' && pathname === '/api/pool/clients') {
+    try {
+      const raw = await readRawBody(req, 65536);
+      const body = raw.length > 0 ? JSON.parse(raw.toString('utf8')) : {};
+      const token =
+        typeof body.token === 'string' && body.token.trim()
+          ? body.token.trim()
+          : `br_${crypto.randomBytes(24).toString('hex')}`;
+      const entry = normalizePoolClient({
+        name: body.name || `成员-${poolState.clients.length + 1}`,
+        token,
+        enabled: true,
+      });
+      poolState.clients.push(entry);
+      savePoolState();
+      broadcastStatus();
+      return sendJson(res, 200, { ok: true, token, pool: getPublicPoolState() });
+    } catch (err) {
+      return sendJson(res, 400, { ok: false, error: err.message });
+    }
+  }
+
+  if (method === 'POST' && pathname === '/api/pool/clients/toggle') {
+    try {
+      const raw = await readRawBody(req, 65536);
+      const body = raw.length > 0 ? JSON.parse(raw.toString('utf8')) : {};
+      const item = poolState.clients.find((c) => c.id === body.id);
+      if (!item) return sendJson(res, 404, { ok: false, error: '未找到指定成员' });
+      item.enabled = body.enabled !== undefined ? Boolean(body.enabled) : !item.enabled;
+      savePoolState();
+      broadcastStatus();
+      return sendJson(res, 200, { ok: true, pool: getPublicPoolState() });
+    } catch (err) {
+      return sendJson(res, 400, { ok: false, error: err.message });
+    }
+  }
+
+  if (method === 'POST' && pathname === '/api/pool/clients/delete') {
+    try {
+      const raw = await readRawBody(req, 65536);
+      const body = raw.length > 0 ? JSON.parse(raw.toString('utf8')) : {};
+      const before = poolState.clients.length;
+      poolState.clients = poolState.clients.filter((c) => c.id !== body.id);
+      if (poolState.clients.length === before) return sendJson(res, 404, { ok: false, error: '未找到指定成员' });
+      savePoolState();
+      broadcastStatus();
+      return sendJson(res, 200, { ok: true, pool: getPublicPoolState() });
+    } catch (err) {
+      return sendJson(res, 400, { ok: false, error: err.message });
+    }
+  }
+
   if (method === 'GET' && pathname === '/api/events') {
     res.writeHead(200, {
       'Content-Type': 'text/event-stream; charset=utf-8',
@@ -1678,6 +2412,7 @@ function onServerReady() {
     console.log(`AI4S Bridge listening on http://${config.bridgeHost}:${config.bridgePort}`);
     console.log(`Admin Console listening on http://${config.adminHost}:${config.adminPort}`);
     resetKeepaliveTimer();
+    quotaGuard.startPolling();
     if (getActiveWebvpnCookie() || isWebvpnUpstream()) {
       runKeepaliveCheck().catch(() => {});
     }
@@ -1689,6 +2424,7 @@ adminServer.listen(config.adminPort, config.adminHost, onServerReady);
 
 function shutdown() {
   if (keepaliveTimer) clearInterval(keepaliveTimer);
+  quotaGuard.stopPolling();
   for (const client of sseClients) {
     try {
       client.end();

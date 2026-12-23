@@ -191,6 +191,184 @@
         </section>
       </section>
 
+      <!-- 2.5 中转池管理（多Key轮询与独立Token） -->
+      <section class="card span-2">
+        <div class="card-head">
+          <div>
+            <h2>中转池管理（多Key轮询与独立Token）</h2>
+            <p class="field-hint">将多人的AI4S Key接入同一池中轮询分摊额度；遇到429/402/5xx自动冷却并无缝切换下一个可用Key，池为空时自动回退.env单Key</p>
+          </div>
+          <div class="inline-controls">
+            <span id="poolSummaryBadge" class="pill pill-muted">0个Key</span>
+            <select id="poolStrategySelect" aria-label="调度策略">
+              <option value="round_robin">轮询均摊 (Round-Robin)</option>
+              <option value="failover">顺序消耗 (Failover)</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="pool-split">
+          <div class="pool-panel">
+            <div class="pool-subhead">
+              <h3>上游API Key池</h3>
+              <span id="poolLegacyKeyHint" class="field-hint"></span>
+            </div>
+            <form id="poolKeyForm" class="pool-inline-form">
+              <input id="poolKeyName" type="text" placeholder="备注名（如：张三）" required />
+              <input id="poolKeyValue" type="password" autocomplete="off" placeholder="AI4S API Key (sk-...)" required />
+              <button class="btn btn-primary" type="submit">添加Key</button>
+            </form>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>备注</th>
+                    <th>Key(脱敏)</th>
+                    <th>状态</th>
+                    <th>成功/失败</th>
+                    <th>操作</th>
+                  </tr>
+                </thead>
+                <tbody id="poolKeysBody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="pool-panel">
+            <div class="pool-subhead">
+              <h3>独立接入Token</h3>
+              <span id="poolLegacyTokenHint" class="field-hint"></span>
+            </div>
+            <form id="poolClientForm" class="pool-inline-form">
+              <input id="poolClientName" type="text" placeholder="成员名（如：李四）" required />
+              <input id="poolClientToken" type="password" autocomplete="off" placeholder="自定义Token（留空自动生成）" />
+              <button class="btn btn-primary" type="submit">添加成员</button>
+            </form>
+            <div id="poolFreshTokenBanner" class="token-banner hidden">
+              <span>新成员Token（仅显示本次，请复制给对应成员）：</span>
+              <code id="poolFreshTokenValue"></code>
+              <button class="btn-mini copy-btn" data-copy-target="poolFreshTokenValue" type="button">复制</button>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>成员</th>
+                    <th>Token(脱敏)</th>
+                    <th>请求(成/败)</th>
+                    <th>最近调用</th>
+                    <th>操作</th>
+                  </tr>
+                </thead>
+                <tbody id="poolClientsBody"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 2.8 额度保护与自动熔断插件 -->
+      <section class="card span-2">
+        <div class="card-head">
+          <div>
+            <h2>额度保护与自动熔断</h2>
+            <p class="field-hint">支持轮询上游剩余额度接口 + 本地Token上限兜底；触达阈值自动熔断（返回429并停止向上游发请求），防止产生额外费用</p>
+          </div>
+          <span id="quotaStatusBadge" class="pill pill-muted">未启用</span>
+        </div>
+
+        <div id="quotaTripBanner" class="token-banner quota-trip-banner hidden">
+          <span id="quotaTripReason">已触发熔断保护</span>
+        </div>
+
+        <div class="quota-metrics">
+          <div class="quota-stat">
+            <div class="kpi-label">上游剩余额度</div>
+            <div id="quotaLastBalance" class="quota-stat-val">--</div>
+            <div id="quotaCheckMeta" class="field-hint">尚未查询</div>
+          </div>
+          <div class="quota-stat">
+            <div class="kpi-label">今日已用Token</div>
+            <div id="quotaDailyTokens" class="quota-stat-val">0</div>
+            <div id="quotaDailyLimitHint" class="field-hint">每日上限：不限制</div>
+          </div>
+          <div class="quota-stat">
+            <div class="kpi-label">累计已用Token</div>
+            <div id="quotaTotalTokens" class="quota-stat-val">0</div>
+            <div id="quotaTotalLimitHint" class="field-hint">累计上限：不限制</div>
+          </div>
+        </div>
+
+        <form id="quotaForm" class="form-grid">
+          <div class="field-row-2">
+            <div class="field checkbox-field">
+              <label class="checkbox-label">
+                <input id="quotaEnabled" type="checkbox" />
+                <span>启用额度上限自动熔断保护</span>
+              </label>
+            </div>
+            <div class="field">
+              <label for="quotaAction" class="field-label">触达上限后的动作</label>
+              <select id="quotaAction">
+                <option value="circuit_break">仅熔断API转发（保留控制台）</option>
+                <option value="shutdown">自动退出桥接进程</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="field-row-2">
+            <div class="field">
+              <label for="quotaBalanceUrl" class="field-label">剩余额度查询接口（支持完整URL或相对路径，如 /v1/dashboard/billing/subscription）</label>
+              <input id="quotaBalanceUrl" type="text" placeholder="留空则仅按本地Token上限熔断" />
+            </div>
+            <div class="field-row-2">
+              <div class="field">
+                <label for="quotaBalanceMethod" class="field-label">请求方法</label>
+                <select id="quotaBalanceMethod">
+                  <option value="GET">GET</option>
+                  <option value="POST">POST</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="quotaBalanceJsonPath" class="field-label">JSON字段路径（留空自动探测）</label>
+                <input id="quotaBalanceJsonPath" type="text" placeholder="如 data.remaining" />
+              </div>
+            </div>
+          </div>
+
+          <div class="field-row-2">
+            <div class="field-row-2">
+              <div class="field">
+                <label for="quotaMinBalance" class="field-label">最低剩余额度阈值（≤触发熔断）</label>
+                <input id="quotaMinBalance" type="number" step="any" placeholder="0" />
+              </div>
+              <div class="field">
+                <label for="quotaPollSec" class="field-label">轮询间隔（秒，0关闭轮询）</label>
+                <input id="quotaPollSec" type="number" min="0" value="60" />
+              </div>
+            </div>
+            <div class="field-row-2">
+              <div class="field">
+                <label for="quotaMaxDailyTokens" class="field-label">每日Token上限（0不限）</label>
+                <input id="quotaMaxDailyTokens" type="number" min="0" value="0" />
+              </div>
+              <div class="field">
+                <label for="quotaMaxTotalTokens" class="field-label">累计Token上限（0不限）</label>
+                <input id="quotaMaxTotalTokens" type="number" min="0" value="0" />
+              </div>
+            </div>
+          </div>
+
+          <div class="row-actions">
+            <button id="btnSaveQuota" class="btn btn-primary" type="submit">保存额度设置</button>
+            <button id="btnCheckQuota" class="btn btn-secondary" type="button">立即查询剩余额度</button>
+            <button id="btnUntripQuota" class="btn btn-ghost" type="button">解除熔断</button>
+            <button id="btnResetQuota" class="btn btn-ghost" type="button">重置本地统计</button>
+            <button id="btnTripQuota" class="btn btn-ghost btn-danger-text" type="button">手动熔断</button>
+          </div>
+        </form>
+      </section>
+
       <!-- 3. 5项验收与流式SSE实时测试台 -->
       <section class="card span-2">
         <div class="card-head">
@@ -345,6 +523,8 @@
                 <th>时间</th>
                 <th>方法与路径</th>
                 <th>模型</th>
+                <th>成员</th>
+                <th>命中Key</th>
                 <th>状态码</th>
                 <th>耗时</th>
                 <th>类型</th>
