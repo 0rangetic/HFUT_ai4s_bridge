@@ -1,0 +1,43 @@
+# 敏感配置与会话文件
+.env
+.env.*
+!.env.example
+.webvpn_cookie
+.webvpn_cookie*
+*.pem
+*.key
+
+# 依赖与构建产物
+node_modules/
+.pnpm-store/
+.npm/
+dist/
+build/
+
+# 日志、PID与临时文件
+*.log
+*.pid
+*.tmp
+logs/
+tmp/
+mobile/bridge.pid
+mobile/bridge.log
+
+# 本地备份（配置迁移留下的副本）
+*.bak
+*.bak_*
+cc-switch.db*
+Merge.yaml
+Merge*.yaml
+Merge.yaml.bak*
+
+# 系统与编辑器
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+*.swp
+
+# 本地视频工程与成片
+video/

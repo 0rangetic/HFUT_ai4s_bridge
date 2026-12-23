@@ -1,0 +1,16 @@
+{
+  "name": "hfut-ai4s-bridge",
+  "version": "1.0.0",
+  "private": true,
+  "description": "HFUT AI4S API bridge and local admin console with WebVPN hot-reload and Termux mobile support",
+  "license": "MIT",
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "scripts": {
+    "start": "node bridge.mjs",
+    "test": "node test/verify.mjs",
+    "test:mobile": "node mobile/verify-mobile.mjs",
+    "bench": "node scripts/bench-tps.mjs"
+  }
+}

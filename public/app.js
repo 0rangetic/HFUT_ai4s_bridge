@@ -1,0 +1,499 @@
+const $ = (id) => document.getElementById(id);
+let dirtyUpstreamUrl = false;
+let dirtyKeepalive = false;
+
+function showToast(msg) {
+  const el = $('toast');
+  el.textContent = msg;
+  el.classList.remove('hidden');
+  clearTimeout(showToast._timer);
+  showToast._timer = setTimeout(() => el.classList.add('hidden'), 2600);
+}
+
+async function apiJson(url, options = {}) {
+  const res = await fetch(url, {
+    headers: { 'Content-Type': 'application/json', ...(options.headers || {}) },
+    ...options,
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data.error || data.detail || `HTTP ${res.status}`);
+  }
+  return data;
+}
+
+function setPill(el, cls, text) {
+  el.className = `pill ${cls}`;
+  el.textContent = text;
+}
+
+function renderStatus(data) {
+  const { bridge, config, webvpn, metrics, clash } = data;
+  const tsUrl = bridge.tailscaleUrl || 'https://your-node.tailxxxxx.ts.net:8443';
+  $('kpiTailscaleUrl').textContent = tsUrl;
+  $('kpiBridgeMode').textContent = `${bridge.host}:${bridge.port} (${bridge.mode === 'webvpn' ? 'WebVPN模式' : '校内直连模式'})`;
+
+  $('museOpenaiUrl').textContent = `${tsUrl}/v1`;
+  $('museAnthropicUrl').textContent = tsUrl;
+  $('museResponsesUrl').textContent = `${tsUrl}/v1/responses`;
+
+  const vpnBadge = $('webvpnBadge');
+  const kpiVpn = $('kpiWebvpnStatus');
+  if (webvpn.status === 'online') {
+    setPill(vpnBadge, 'pill-ok', 'WebVPN在线');
+    kpiVpn.textContent = '会话有效';
+  } else if (webvpn.status === 'expired') {
+    setPill(vpnBadge, 'pill-err', 'WebVPN已过期');
+    kpiVpn.textContent = '需要重登';
+  } else if (webvpn.status === 'error') {
+    setPill(vpnBadge, 'pill-warn', 'WebVPN连接异常');
+    kpiVpn.textContent = '连接异常';
+  } else if (webvpn.status === 'unconfigured') {
+    setPill(vpnBadge, 'pill-warn', 'WebVPN未填Cookie');
+    kpiVpn.textContent = '待填Cookie';
+  } else {
+    setPill(vpnBadge, 'pill-muted', 'WebVPN未检测');
+    kpiVpn.textContent = '未检测';
+  }
+  $('kpiWebvpnMeta').textContent = webvpn.lastCheckedAt
+    ? `${webvpn.lastCheckedAt} · ${webvpn.lastMessage}`
+    : webvpn.lastMessage;
+
+  const total = metrics.totalRequests || 0;
+  const rate = total > 0 ? Math.round((metrics.successRequests / total) * 100) : 0;
+  $('kpiRequests').textContent = `${total}次`;
+  $('kpiSuccessRate').textContent = total > 0 ? `成功${metrics.successRequests} · 成功率${rate}%` : '暂无请求';
+  $('kpiLatency').textContent = `${metrics.avgLatencyMs || 0} ms`;
+
+  const keyOk = config.ai4sApiKeySet ? 'AI4S Key已填' : 'AI4S Key未填';
+  const tokOk = config.bridgeTokenSet ? 'Token已设' : 'Token未设';
+  $('kpiSecretsState').textContent = `${keyOk} · ${tokOk}`;
+
+  // 表单状态同步（不覆盖用户尚未保存的编辑内容）
+  if (!dirtyUpstreamUrl && document.activeElement !== $('upstreamBaseUrl')) {
+    $('upstreamBaseUrl').value = config.upstreamBaseUrl || '';
+  }
+  if (!dirtyKeepalive && document.activeElement !== $('keepaliveMinutes')) {
+    $('keepaliveMinutes').value = config.keepaliveMinutes ?? 10;
+  }
+  $('allowXApiKey').checked = Boolean(config.allowXApiKey);
+
+  $('webvpnCookieHint').textContent = config.webvpnCookieSet
+    ? `当前已配置：${config.webvpnCookieMasked}`
+    : '当前未设置';
+  setPill(
+    $('cookieBadge'),
+    config.webvpnCookieSet ? 'pill-ok' : 'pill-muted',
+    config.webvpnCookieSet ? 'Cookie已加载' : 'Cookie未配置'
+  );
+  $('ai4sKeyHint').textContent = config.ai4sApiKeySet
+    ? `当前已配置：${config.ai4sApiKeyMasked}`
+    : '当前未设置（必填）';
+  $('bridgeTokenHint').textContent = config.bridgeTokenSet
+    ? `当前已配置：${config.bridgeTokenMasked}`
+    : '当前未设置（必填）';
+
+  // Clash Verge 状态
+  if (clash) {
+    $('clashSnippet').textContent = clash.snippet;
+    if (clash.configured) {
+      setPill($('clashBadge'), 'pill-ok', 'Merge.yaml已写入');
+      $('clashDesc').textContent = `已检测到 ${clash.mergePath} 包含合工大直连规则。请在Clash Verge配置页刷新或切换一次配置使其生效。`;
+    } else if (clash.exists) {
+      setPill($('clashBadge'), 'pill-warn', '未检测到规则');
+      $('clashDesc').textContent = `已找到 ${clash.mergePath}，但未检测到hfut.edu.cn直连规则，可复制下方片段加入。`;
+    } else {
+      setPill($('clashBadge'), 'pill-muted', '未找到Clash Verge');
+      $('clashDesc').textContent = '未检测到Clash Verge Merge.yaml路径。';
+    }
+  }
+}
+
+function createLogRow(entry) {
+  const tr = document.createElement('tr');
+  const statusCls =
+    entry.status >= 200 && entry.status < 300
+      ? 'pill-ok'
+      : entry.status === 401 || entry.status === 404
+        ? 'pill-warn'
+        : 'pill-err';
+
+  tr.innerHTML = `
+    <td>${escapeHtml(entry.time)}</td>
+    <td><code>${escapeHtml(entry.method)} ${escapeHtml(entry.path)}</code></td>
+    <td><code>${escapeHtml(entry.model || '-')}</code></td>
+    <td><span class="pill ${statusCls}">${escapeHtml(String(entry.status))}</span></td>
+    <td>${escapeHtml(String(entry.durationMs))} ms</td>
+    <td>${escapeHtml(entry.kind || 'proxy')}</td>
+  `;
+  return tr;
+}
+
+function escapeHtml(s) {
+  return String(s)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function renderLogs(list) {
+  const tbody = $('logsBody');
+  tbody.innerHTML = '';
+  for (const item of list) {
+    tbody.appendChild(createLogRow(item));
+  }
+}
+
+function prependLog(entry) {
+  const tbody = $('logsBody');
+  tbody.prepend(createLogRow(entry));
+  while (tbody.children.length > 200) {
+    tbody.removeChild(tbody.lastChild);
+  }
+}
+
+async function refreshAll() {
+  try {
+    const [statusData, logsData] = await Promise.all([
+      apiJson('/api/status'),
+      apiJson('/api/logs'),
+    ]);
+    renderStatus(statusData);
+    renderLogs(logsData.logs || []);
+  } catch (err) {
+    showToast(`刷新失败：${err.message}`);
+  }
+}
+
+function setAcceptanceState(type, ok, status, durationMs, detail) {
+  const badge = $(`accStatus-${type}`);
+  const desc = $(`accDetail-${type}`);
+  if (ok === null) {
+    setPill(badge, 'pill-warn', '测试中...');
+  } else {
+    setPill(badge, ok ? 'pill-ok' : 'pill-err', ok ? `通过 (${status})` : `失败 (${status})`);
+  }
+  desc.textContent = `${durationMs ? `${durationMs}ms · ` : ''}${detail}`;
+}
+
+async function runSingleAcceptance(type) {
+  const model = $('testModel').value;
+  const message = $('testMessage').value.trim() || '你好';
+  setAcceptanceState(type, null, '', 0, '正在请求...');
+  try {
+    const res = await apiJson('/api/test/acceptance', {
+      method: 'POST',
+      body: JSON.stringify({ type, model, message }),
+    });
+    setAcceptanceState(type, res.ok, res.status, res.durationMs, res.detail || '');
+    return res.ok;
+  } catch (err) {
+    setAcceptanceState(type, false, 500, 0, err.message);
+    return false;
+  }
+}
+
+async function runStreamAcceptance() {
+  const model = $('testModel').value;
+  const message = $('testMessage').value.trim() || '你好';
+  const outEl = $('streamOutput');
+  const tlEl = $('streamTimeline');
+  outEl.textContent = '';
+  tlEl.innerHTML = '';
+  setAcceptanceState('stream', null, '', 0, '正在建立SSE流...');
+
+  const res = await fetch('/api/test/stream', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ model, message }),
+  });
+
+  if (!res.ok || !res.body) {
+    setAcceptanceState('stream', false, res.status, 0, '无法建立流式连接');
+    return false;
+  }
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder('utf-8');
+  let buffer = '';
+  let ok = false;
+  let totalMs = 0;
+  let chunks = 0;
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    const frames = buffer.split('\n\n');
+    buffer = frames.pop() ?? '';
+
+    for (const frame of frames) {
+      const lines = frame.split('\n');
+      let evt = 'message';
+      let dataLine = '';
+      for (const l of lines) {
+        if (l.startsWith('event:')) evt = l.slice(6).trim();
+        if (l.startsWith('data:')) dataLine = l.slice(5).trim();
+      }
+      if (!dataLine) continue;
+      const payload = JSON.parse(dataLine);
+
+      if (evt === 'chunk') {
+        chunks = payload.index;
+        if (payload.text) outEl.textContent += payload.text;
+        const row = document.createElement('div');
+        row.textContent = `#${payload.index} +${payload.elapsedMs}ms (间隔${payload.deltaMs}ms) ${JSON.stringify(payload.text || '')}`;
+        tlEl.appendChild(row);
+        tlEl.scrollTop = tlEl.scrollHeight;
+      } else if (evt === 'done' || evt === 'end') {
+        totalMs = payload.totalMs || 0;
+        chunks = payload.chunks || chunks;
+        ok = chunks > 0;
+      } else if (evt === 'fail') {
+        outEl.textContent = `错误 (${payload.status}): ${payload.message}`;
+        setAcceptanceState('stream', false, payload.status || 502, 0, payload.message || '流式失败');
+        return false;
+      }
+    }
+  }
+
+  setAcceptanceState(
+    'stream',
+    ok,
+    ok ? 200 : 502,
+    totalMs,
+    ok ? `共收到${chunks}个流式分块` : '未收到有效SSE分块'
+  );
+  return ok;
+}
+
+async function runBenchmarkForModel(model) {
+  const row = document.querySelector(`#benchBody tr[data-model="${model}"]`);
+  if (!row) return;
+  const statusTd = row.querySelector('.bench-status');
+  const ttftTd = row.querySelector('.bench-ttft');
+  const totalTd = row.querySelector('.bench-total');
+  const tokensTd = row.querySelector('.bench-tokens');
+  const genTpsTd = row.querySelector('.bench-gentps');
+  const overallTpsTd = row.querySelector('.bench-overalltps');
+
+  statusTd.innerHTML = '<span class="pill pill-warn">测速中...</span>';
+  try {
+    const res = await apiJson('/api/test/benchmark', {
+      method: 'POST',
+      body: JSON.stringify({ model }),
+    });
+    if (res.ok) {
+      statusTd.innerHTML = `<span class="pill pill-ok">成功 (${res.status})</span>`;
+      ttftTd.textContent = res.ttftMs != null ? `${res.ttftMs} ms` : '--';
+      totalTd.textContent = `${res.totalMs} ms`;
+      tokensTd.textContent = `${res.completionTokens}${res.tokensEstimated ? ' (估算)' : ''}`;
+      genTpsTd.innerHTML =
+        res.bufferedBurst || res.genTps == null
+          ? '<span class="field-hint" title="响应短于WebVPN缓冲阈值导致整包到达，请以综合TPS为准">整包到达</span>'
+          : `<strong>${res.genTps}</strong>`;
+      overallTpsTd.textContent = String(res.overallTps);
+    } else {
+      statusTd.innerHTML = `<span class="pill pill-err" title="${escapeHtml(res.error || '')}">失败 (${res.status})</span>`;
+      ttftTd.textContent = '--';
+      totalTd.textContent = `${res.totalMs || 0} ms`;
+      tokensTd.textContent = res.error || '--';
+      genTpsTd.textContent = '--';
+      overallTpsTd.textContent = '--';
+    }
+  } catch (err) {
+    statusTd.innerHTML = '<span class="pill pill-err">异常</span>';
+    tokensTd.textContent = err.message;
+  }
+}
+
+function bindEvents() {
+  document.addEventListener('click', async (e) => {
+    const copyBtn = e.target.closest('.copy-btn');
+    if (copyBtn) {
+      const targetId = copyBtn.getAttribute('data-copy-target');
+      const text = $(targetId)?.textContent?.trim() || '';
+      if (!text) return;
+      try {
+        await navigator.clipboard.writeText(text);
+        showToast('已复制到剪贴板');
+      } catch {
+        showToast('复制失败，请手动选中复制');
+      }
+      return;
+    }
+
+    const accBtn = e.target.closest('.run-acc-btn');
+    if (accBtn) {
+      await runSingleAcceptance(accBtn.getAttribute('data-type'));
+      return;
+    }
+
+    const benchBtn = e.target.closest('.run-bench-btn');
+    if (benchBtn) {
+      await runBenchmarkForModel(benchBtn.getAttribute('data-model'));
+    }
+  });
+
+  $('btnRefresh').addEventListener('click', refreshAll);
+
+  $('btnKeepalive').addEventListener('click', async () => {
+    try {
+      const res = await apiJson('/api/keepalive', { method: 'POST', body: '{}' });
+      showToast(`保活检测完成：${res.webvpn?.lastMessage || ''}`);
+      await refreshAll();
+    } catch (err) {
+      showToast(`保活失败：${err.message}`);
+    }
+  });
+
+  $('btnParseCurl').addEventListener('click', async () => {
+    try {
+      const res = await apiJson('/api/parse-curl', {
+        method: 'POST',
+        body: JSON.stringify({ curl: $('curlInput').value }),
+      });
+      if (res.upstreamBaseUrl) {
+        $('upstreamBaseUrl').value = res.upstreamBaseUrl;
+        dirtyUpstreamUrl = true;
+      }
+      if (res.webvpnCookie) $('webvpnCookie').value = res.webvpnCookie;
+      showToast(
+        res.hasUrl || res.hasCookie
+          ? '解析成功，请点击“保存配置”使其生效'
+          : '未识别到URL或Cookie'
+      );
+    } catch (err) {
+      showToast(`解析失败：${err.message}`);
+    }
+  });
+
+  $('btnWengineEstimate').addEventListener('click', async () => {
+    try {
+      const res = await apiJson('/api/wengine-encode', {
+        method: 'POST',
+        body: JSON.stringify({ target: 'http://172.31.243.207' }),
+      });
+      $('upstreamBaseUrl').value = res.url;
+      dirtyUpstreamUrl = true;
+      showToast('已填入默认Wengine映射地址（若学校密钥不同请用cURL导入）');
+    } catch (err) {
+      showToast(`估算失败：${err.message}`);
+    }
+  });
+
+  $('btnModeDirect').addEventListener('click', () => {
+    $('upstreamBaseUrl').value = 'http://172.31.243.207';
+    dirtyUpstreamUrl = true;
+    showToast('已切换为校内直连地址，点击保存即可生效');
+  });
+
+  $('upstreamBaseUrl').addEventListener('input', () => {
+    dirtyUpstreamUrl = true;
+  });
+  $('keepaliveMinutes').addEventListener('input', () => {
+    dirtyKeepalive = true;
+  });
+
+  $('btnClearCookie').addEventListener('click', async () => {
+    try {
+      const res = await apiJson('/api/config', {
+        method: 'POST',
+        body: JSON.stringify({ clearWebvpnCookie: true }),
+      });
+      $('webvpnCookie').value = '';
+      renderStatus(res.status);
+      showToast('已清空WebVPN Cookie');
+    } catch (err) {
+      showToast(`清空失败：${err.message}`);
+    }
+  });
+
+  $('btnGenToken').addEventListener('click', async () => {
+    try {
+      const res = await apiJson('/api/generate-token', {
+        method: 'POST',
+        body: JSON.stringify({ save: true }),
+      });
+      $('freshTokenValue').textContent = res.token;
+      $('freshTokenBanner').classList.remove('hidden');
+      showToast('已生成并保存新BRIDGE_TOKEN');
+      await refreshAll();
+    } catch (err) {
+      showToast(`生成失败：${err.message}`);
+    }
+  });
+
+  $('configForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    try {
+      const payload = {
+        upstreamBaseUrl: $('upstreamBaseUrl').value.trim(),
+        keepaliveMinutes: Number($('keepaliveMinutes').value),
+        allowXApiKey: $('allowXApiKey').checked,
+      };
+      const cookieVal = $('webvpnCookie').value.trim();
+      const keyVal = $('ai4sApiKey').value.trim();
+      const tokVal = $('bridgeToken').value.trim();
+      if (cookieVal) payload.webvpnCookie = cookieVal;
+      if (keyVal) payload.ai4sApiKey = keyVal;
+      if (tokVal) payload.bridgeToken = tokVal;
+
+      const res = await apiJson('/api/config', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      });
+      $('webvpnCookie').value = '';
+      $('ai4sApiKey').value = '';
+      $('bridgeToken').value = '';
+      dirtyUpstreamUrl = false;
+      dirtyKeepalive = false;
+      renderStatus(res.status);
+      showToast('配置已保存并立即热生效');
+    } catch (err) {
+      showToast(`保存失败：${err.message}`);
+    }
+  });
+
+  $('btnRunStreamOnly').addEventListener('click', runStreamAcceptance);
+
+  $('btnRunAllAcceptance').addEventListener('click', async () => {
+    await runSingleAcceptance('direct');
+    await runSingleAcceptance('bridge');
+    await runStreamAcceptance();
+    await runSingleAcceptance('noauth');
+    await runSingleAcceptance('notfound');
+    showToast('5项验收测试执行完毕');
+  });
+
+  $('btnRunBenchAll').addEventListener('click', async () => {
+    const models = ['DeepSeek-V4.1-Flash', 'GLM-5.3', 'GLM-5.3-Flash', 'Qwen3.8-Flash'];
+    for (const m of models) {
+      await runBenchmarkForModel(m);
+    }
+    showToast('全部4个模型TPS测速完成');
+  });
+}
+
+function connectEvents() {
+  const es = new EventSource('/api/events');
+  es.addEventListener('status', (e) => {
+    try {
+      renderStatus(JSON.parse(e.data));
+    } catch {
+      // ignore
+    }
+  });
+  es.addEventListener('log', (e) => {
+    try {
+      prependLog(JSON.parse(e.data));
+    } catch {
+      // ignore
+    }
+  });
+}
+
+bindEvents();
+refreshAll();
+connectEvents();

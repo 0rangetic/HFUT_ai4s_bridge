@@ -1,0 +1,56 @@
+{
+  "models": [
+    {
+      "model_name": "DeepSeek-V4.1-Flash",
+      "aliases": ["ds", "deepseek", "ds-flash"],
+      "context_window": 131072,
+      "max_output_tokens": 16384,
+      "supports_extended_thinking": true,
+      "supports_json_mode": true,
+      "supports_function_calling": true,
+      "supports_images": false,
+      "max_image_size_mb": 0.0,
+      "intelligence_score": 16,
+      "description": "HFUT AI4S DeepSeek-V4.1-Flash via local bridge (~193 tok/s)"
+    },
+    {
+      "model_name": "GLM-5.3",
+      "aliases": ["glm", "glm53"],
+      "context_window": 131072,
+      "max_output_tokens": 16384,
+      "supports_extended_thinking": true,
+      "supports_json_mode": true,
+      "supports_function_calling": true,
+      "supports_images": false,
+      "max_image_size_mb": 0.0,
+      "intelligence_score": 15,
+      "description": "HFUT AI4S GLM-5.3 via local bridge"
+    },
+    {
+      "model_name": "GLM-5.3-Flash",
+      "aliases": ["glmf", "glm-flash"],
+      "context_window": 131072,
+      "max_output_tokens": 16384,
+      "supports_extended_thinking": true,
+      "supports_json_mode": true,
+      "supports_function_calling": true,
+      "supports_images": false,
+      "max_image_size_mb": 0.0,
+      "intelligence_score": 13,
+      "description": "HFUT AI4S GLM-5.3-Flash via local bridge"
+    },
+    {
+      "model_name": "Qwen3.8-Flash",
+      "aliases": ["qwen", "qwen-flash"],
+      "context_window": 131072,
+      "max_output_tokens": 16384,
+      "supports_extended_thinking": true,
+      "supports_json_mode": true,
+      "supports_function_calling": true,
+      "supports_images": false,
+      "max_image_size_mb": 0.0,
+      "intelligence_score": 12,
+      "description": "HFUT AI4S Qwen3.8-Flash via local bridge"
+    }
+  ]
+}

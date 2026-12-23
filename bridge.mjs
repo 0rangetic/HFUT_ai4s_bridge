@@ -1,0 +1,1705 @@
+import http from 'node:http';
+import https from 'node:https';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const ENV_FILE = path.resolve(process.env.ENV_FILE || path.join(__dirname, '.env'));
+const PUBLIC_DIR = path.join(__dirname, 'public');
+const MAX_BODY_BYTES = 25 * 1024 * 1024;
+const MAX_LOGS = 200;
+
+const ALLOWED_BRIDGE_POST_PATHS = new Set([
+  '/v1/chat/completions',
+  '/v1/messages',
+  '/v1/responses',
+]);
+
+const HOP_BY_HOP_HEADERS = new Set([
+  'connection',
+  'keep-alive',
+  'proxy-authenticate',
+  'proxy-authorization',
+  'te',
+  'trailer',
+  'transfer-encoding',
+  'upgrade',
+]);
+
+const CLASH_RULES_SNIPPET = `prepend-rules:
+  - DOMAIN-SUFFIX,hfut.edu.cn,DIRECT
+  - IP-CIDR,172.31.243.207/32,DIRECT,no-resolve
+  - IP-CIDR,172.31.0.0/16,DIRECT,no-resolve
+  - IP-CIDR,210.45.240.0/20,DIRECT,no-resolve
+  - IP-CIDR,222.195.0.0/16,DIRECT,no-resolve`;
+
+// ---------------- 工具函数 ----------------
+
+function pad2(n) {
+  return String(n).padStart(2, '0');
+}
+
+function formatTimestamp(d = new Date()) {
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
+}
+
+function maskSecret(val) {
+  if (!val || typeof val !== 'string') return '';
+  const trimmed = val.trim();
+  if (!trimmed) return '';
+  if (trimmed.length <= 8) return '****';
+  return `${trimmed.slice(0, 4)}...${trimmed.slice(-4)}`;
+}
+
+function sha256Buf(str) {
+  return crypto.createHash('sha256').update(str, 'utf8').digest();
+}
+
+function safeTokenEqual(candidate, expected) {
+  if (!candidate || !expected) return false;
+  return crypto.timingSafeEqual(sha256Buf(candidate), sha256Buf(expected));
+}
+
+function sanitizeModelName(raw) {
+  if (typeof raw !== 'string') return '-';
+  const cleaned = raw.trim().replace(/[^a-zA-Z0-9._:/-]/g, '');
+  if (!cleaned) return '-';
+  return cleaned.slice(0, 64);
+}
+
+function normalizeCookie(raw) {
+  if (typeof raw !== 'string') return '';
+  let s = raw.replace(/[\r\n]+/g, ' ').trim();
+  if (!s) return '';
+  if (/^cookie\s*:/i.test(s)) {
+    s = s.replace(/^cookie\s*:\s*/i, '').trim();
+  }
+  if (!s) return '';
+  if (!s.includes('=') && /^[a-zA-Z0-9._-]+$/.test(s)) {
+    return `wengine_vpn_ticketwebvpn_hfut_edu_cn=${s}`;
+  }
+  return s;
+}
+
+function isValidBridgeHost(host) {
+  if (host === '127.0.0.1' || host === '::1') return true;
+  return /^100\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.test(host);
+}
+
+function isValidAdminHost(host) {
+  return host === '127.0.0.1' || host === '::1';
+}
+
+function parseEnvFile(filePath) {
+  const result = {};
+  if (!fs.existsSync(filePath)) return result;
+  const lines = fs.readFileSync(filePath, 'utf8').split(/\r?\n/);
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    const eqIdx = trimmed.indexOf('=');
+    if (eqIdx <= 0) continue;
+    const key = trimmed.slice(0, eqIdx).trim();
+    let val = trimmed.slice(eqIdx + 1).trim();
+    if (
+      (val.startsWith('"') && val.endsWith('"') && val.length >= 2) ||
+      (val.startsWith("'") && val.endsWith("'") && val.length >= 2)
+    ) {
+      val = val.slice(1, -1);
+    }
+    result[key] = val;
+  }
+  return result;
+}
+
+function formatEnvValue(val) {
+  const s = String(val ?? '');
+  if (/[\s#'"`]/.test(s)) {
+    return `"${s.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
+  }
+  return s;
+}
+
+function writeFileAtomic(filePath, content) {
+  const dir = path.dirname(filePath);
+  if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+  const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+  fs.writeFileSync(tmp, content, 'utf8');
+  fs.renameSync(tmp, filePath);
+}
+
+// ---------------- 配置管理 ----------------
+
+function loadInitialConfig() {
+  const fileEnv = parseEnvFile(ENV_FILE);
+  const pick = (key, fallback = '') => {
+    if (process.env[key] !== undefined) return process.env[key];
+    if (fileEnv[key] !== undefined) return fileEnv[key];
+    return fallback;
+  };
+
+  const cookieFileSetting =
+    process.env.COOKIE_FILE ||
+    pick('WEBVPN_COOKIE_FILE', '.webvpn_cookie');
+
+  const resolvedCookieFile = path.isAbsolute(cookieFileSetting)
+    ? cookieFileSetting
+    : path.resolve(path.dirname(ENV_FILE), cookieFileSetting);
+
+  return {
+    bridgeHost: pick('BRIDGE_HOST', '127.0.0.1').trim(),
+    bridgePort: Number(pick('BRIDGE_PORT', '18433')) || 18433,
+    adminHost: pick('ADMIN_HOST', '127.0.0.1').trim(),
+    adminPort: Number(pick('ADMIN_PORT', '18434')) || 18434,
+    upstreamBaseUrl: pick('UPSTREAM_BASE_URL', 'http://172.31.243.207').trim().replace(/\/+$/, ''),
+    ai4sApiKey: pick('AI4S_API_KEY', '').trim(),
+    bridgeToken: pick('BRIDGE_TOKEN', '').trim(),
+    envWebvpnCookie: normalizeCookie(pick('WEBVPN_COOKIE', '')),
+    cookieFileSetting,
+    cookieFilePath: resolvedCookieFile,
+    keepaliveMinutes: Math.max(0, Number(pick('WEBVPN_KEEPALIVE_MINUTES', '10')) || 0),
+    upstreamTimeoutMs: Math.max(1000, Number(pick('UPSTREAM_TIMEOUT_MS', '300000')) || 300000),
+    allowXApiKey: String(pick('ALLOW_X_API_KEY', 'true')).toLowerCase() !== 'false',
+    tailscalePublicUrl: pick('TAILSCALE_PUBLIC_URL', 'https://your-node.tailxxxxx.ts.net:8443').trim().replace(/\/+$/, ''),
+  };
+}
+
+const config = loadInitialConfig();
+
+if (!isValidBridgeHost(config.bridgeHost)) {
+  console.error(`[FATAL] 拒绝启动：BRIDGE_HOST=${config.bridgeHost} 不安全。仅允许 127.0.0.1 / ::1 / 100.x.x.x。`);
+  process.exit(1);
+}
+if (!isValidAdminHost(config.adminHost)) {
+  console.error(`[FATAL] 拒绝启动：ADMIN_HOST=${config.adminHost} 仅允许 127.0.0.1 或 ::1。`);
+  process.exit(1);
+}
+
+let cachedFileCookie = '';
+let cachedFileCookieMtime = -1;
+
+function getActiveWebvpnCookie() {
+  try {
+    if (fs.existsSync(config.cookieFilePath)) {
+      const stat = fs.statSync(config.cookieFilePath);
+      if (stat.mtimeMs !== cachedFileCookieMtime) {
+        cachedFileCookieMtime = stat.mtimeMs;
+        cachedFileCookie = normalizeCookie(fs.readFileSync(config.cookieFilePath, 'utf8'));
+      }
+      if (cachedFileCookie) return cachedFileCookie;
+    } else if (cachedFileCookieMtime !== -1) {
+      cachedFileCookieMtime = -1;
+      cachedFileCookie = '';
+    }
+  } catch {
+    // 忽略瞬时读取错误，回退到内存或 .env 中的 cookie
+  }
+  return config.envWebvpnCookie || '';
+}
+
+function isWebvpnUpstream() {
+  try {
+    const u = new URL(config.upstreamBaseUrl);
+    return u.hostname.includes('webvpn') || u.pathname.includes('/http/');
+  } catch {
+    return false;
+  }
+}
+
+function getWebvpnOrigin() {
+  try {
+    const u = new URL(config.upstreamBaseUrl);
+    if (u.hostname.includes('webvpn') || u.pathname.includes('/http/')) {
+      return u.origin;
+    }
+  } catch {
+    // ignore
+  }
+  return 'https://webvpn.hfut.edu.cn';
+}
+
+function saveConfigPatch(patch) {
+  if (typeof patch.upstreamBaseUrl === 'string' && patch.upstreamBaseUrl.trim()) {
+    const cleaned = patch.upstreamBaseUrl.trim().replace(/\/+$/, '');
+    const parsed = new URL(cleaned);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      throw new Error('UPSTREAM_BASE_URL 必须以 http:// 或 https:// 开头');
+    }
+    config.upstreamBaseUrl = cleaned;
+  }
+  if (typeof patch.ai4sApiKey === 'string' && patch.ai4sApiKey.trim()) {
+    config.ai4sApiKey = patch.ai4sApiKey.trim();
+  }
+  if (typeof patch.bridgeToken === 'string' && patch.bridgeToken.trim()) {
+    config.bridgeToken = patch.bridgeToken.trim();
+  }
+  if (patch.keepaliveMinutes !== undefined) {
+    const mins = Number(patch.keepaliveMinutes);
+    if (!Number.isNaN(mins) && mins >= 0) {
+      config.keepaliveMinutes = mins;
+    }
+  }
+  if (patch.upstreamTimeoutMs !== undefined) {
+    const ms = Number(patch.upstreamTimeoutMs);
+    if (!Number.isNaN(ms) && ms >= 1000) {
+      config.upstreamTimeoutMs = ms;
+    }
+  }
+  if (typeof patch.allowXApiKey === 'boolean') {
+    config.allowXApiKey = patch.allowXApiKey;
+  }
+  if (typeof patch.tailscalePublicUrl === 'string' && patch.tailscalePublicUrl.trim()) {
+    config.tailscalePublicUrl = patch.tailscalePublicUrl.trim().replace(/\/+$/, '');
+  }
+
+  if (patch.clearWebvpnCookie === true) {
+    config.envWebvpnCookie = '';
+    cachedFileCookie = '';
+    cachedFileCookieMtime = -1;
+    if (fs.existsSync(config.cookieFilePath)) {
+      fs.unlinkSync(config.cookieFilePath);
+    }
+  } else if (typeof patch.webvpnCookie === 'string' && patch.webvpnCookie.trim()) {
+    const norm = normalizeCookie(patch.webvpnCookie);
+    writeFileAtomic(config.cookieFilePath, norm + '\n');
+    const stat = fs.statSync(config.cookieFilePath);
+    cachedFileCookie = norm;
+    cachedFileCookieMtime = stat.mtimeMs;
+    config.envWebvpnCookie = '';
+  }
+
+  const envLines = [
+    `BRIDGE_HOST=${formatEnvValue(config.bridgeHost)}`,
+    `BRIDGE_PORT=${formatEnvValue(config.bridgePort)}`,
+    `ADMIN_HOST=${formatEnvValue(config.adminHost)}`,
+    `ADMIN_PORT=${formatEnvValue(config.adminPort)}`,
+    `UPSTREAM_BASE_URL=${formatEnvValue(config.upstreamBaseUrl)}`,
+    `AI4S_API_KEY=${formatEnvValue(config.ai4sApiKey)}`,
+    `BRIDGE_TOKEN=${formatEnvValue(config.bridgeToken)}`,
+    `WEBVPN_COOKIE=${formatEnvValue(config.envWebvpnCookie)}`,
+    `WEBVPN_COOKIE_FILE=${formatEnvValue(config.cookieFileSetting)}`,
+    `WEBVPN_KEEPALIVE_MINUTES=${formatEnvValue(config.keepaliveMinutes)}`,
+    `UPSTREAM_TIMEOUT_MS=${formatEnvValue(config.upstreamTimeoutMs)}`,
+    `ALLOW_X_API_KEY=${formatEnvValue(config.allowXApiKey)}`,
+    `TAILSCALE_PUBLIC_URL=${formatEnvValue(config.tailscalePublicUrl)}`,
+    '',
+  ];
+  writeFileAtomic(ENV_FILE, envLines.join('\n'));
+  resetKeepaliveTimer();
+}
+
+// ---------------- 状态、日志与 SSE 广播 ----------------
+
+const metrics = {
+  startedAt: new Date().toISOString(),
+  totalRequests: 0,
+  successRequests: 0,
+  errorRequests: 0,
+  totalLatencyMs: 0,
+};
+
+const webvpnState = {
+  status: 'unknown', // unknown | online | expired | error | unconfigured
+  lastCheckedAt: null,
+  lastHttpStatus: null,
+  lastMessage: '尚未检测',
+};
+
+const logs = [];
+const sseClients = new Set();
+
+function emitLog({ method, path: reqPath, model = '-', status, durationMs, kind = 'proxy' }) {
+  const time = formatTimestamp();
+  const entry = {
+    id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+    time,
+    method,
+    path: reqPath,
+    model,
+    status,
+    durationMs,
+    kind,
+  };
+  logs.unshift(entry);
+  if (logs.length > MAX_LOGS) logs.length = MAX_LOGS;
+
+  console.log(`[${time}] ${method} ${reqPath} | model=${model} | status=${status} | ${durationMs}ms`);
+
+  const payload = `event: log\ndata: ${JSON.stringify(entry)}\n\n`;
+  for (const client of sseClients) {
+    try {
+      client.write(payload);
+    } catch {
+      sseClients.delete(client);
+    }
+  }
+}
+
+function broadcastStatus() {
+  const payload = `event: status\ndata: ${JSON.stringify(getPublicStatus())}\n\n`;
+  for (const client of sseClients) {
+    try {
+      client.write(payload);
+    } catch {
+      sseClients.delete(client);
+    }
+  }
+}
+
+// ---------------- HTTP 请求体与响应辅助 ----------------
+
+function readRawBody(req, maxBytes = MAX_BODY_BYTES) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let total = 0;
+    let settled = false;
+
+    req.on('data', (chunk) => {
+      if (settled) return;
+      total += chunk.length;
+      if (total > maxBytes) {
+        settled = true;
+        const err = new Error('PAYLOAD_TOO_LARGE');
+        err.code = 'PAYLOAD_TOO_LARGE';
+        reject(err);
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+
+    req.on('end', () => {
+      if (settled) return;
+      settled = true;
+      resolve(Buffer.concat(chunks));
+    });
+
+    req.on('error', (err) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    });
+  });
+}
+
+function sendJson(res, statusCode, obj) {
+  if (res.writableEnded) return;
+  const body = JSON.stringify(obj);
+  if (!res.headersSent) {
+    res.writeHead(statusCode, {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Cache-Control': 'no-store',
+    });
+  }
+  res.end(body);
+}
+
+// ---------------- WebVPN 保活心跳 ----------------
+
+let keepaliveTimer = null;
+
+async function runKeepaliveCheck() {
+  const cookie = getActiveWebvpnCookie();
+  if (!cookie) {
+    webvpnState.status = isWebvpnUpstream() ? 'unconfigured' : 'unknown';
+    webvpnState.lastCheckedAt = formatTimestamp();
+    webvpnState.lastHttpStatus = null;
+    webvpnState.lastMessage = isWebvpnUpstream() ? '未配置 WebVPN Cookie' : '当前为直连模式（未配置 Cookie）';
+    broadcastStatus();
+    return { ...webvpnState };
+  }
+
+  const origin = getWebvpnOrigin();
+  const targetUrl = new URL('/', origin);
+  const clientMod = targetUrl.protocol === 'https:' ? https : http;
+  const started = Date.now();
+
+  return new Promise((resolve) => {
+    const req = clientMod.request(
+      targetUrl,
+      {
+        method: 'GET',
+        timeout: 15000,
+        headers: {
+          Host: targetUrl.host,
+          Cookie: cookie,
+          'Accept-Encoding': 'identity',
+          'User-Agent': 'HFUT-AI4S-Bridge/1.0',
+        },
+      },
+      (res) => {
+        const status = res.statusCode || 0;
+        const location = String(res.headers.location || '');
+        const contentType = String(res.headers['content-type'] || '').toLowerCase();
+        const chunks = [];
+        let bytes = 0;
+
+        res.on('data', (c) => {
+          if (bytes < 4096) {
+            chunks.push(c);
+            bytes += c.length;
+          }
+        });
+
+        res.on('end', () => {
+          const durationMs = Date.now() - started;
+          const preview = Buffer.concat(chunks).toString('utf8');
+          const isRedirectLogin =
+            (status >= 300 && status < 400) ||
+            location.toLowerCase().includes('/login');
+          const looksLikeLoginPage =
+            contentType.includes('text/html') &&
+            (preview.includes('cas/login') || preview.includes('统一身份认证'));
+
+          webvpnState.lastCheckedAt = formatTimestamp();
+          webvpnState.lastHttpStatus = status;
+
+          if (isRedirectLogin || looksLikeLoginPage) {
+            webvpnState.status = 'expired';
+            webvpnState.lastMessage = `会话已过期 (HTTP ${status})，请重新登录 WebVPN 更新 Cookie`;
+          } else if (status >= 200 && status < 300) {
+            webvpnState.status = 'online';
+            webvpnState.lastMessage = `会话有效 (HTTP ${status})`;
+          } else {
+            webvpnState.status = 'error';
+            webvpnState.lastMessage = `保活异常 (HTTP ${status})`;
+          }
+
+          emitLog({
+            method: 'KEEPALIVE',
+            path: targetUrl.pathname,
+            model: '-',
+            status,
+            durationMs,
+            kind: 'keepalive',
+          });
+          broadcastStatus();
+          resolve({ ...webvpnState });
+        });
+      }
+    );
+
+    req.on('timeout', () => {
+      req.destroy(new Error('KEEPALIVE_TIMEOUT'));
+    });
+
+    req.on('error', (err) => {
+      const durationMs = Date.now() - started;
+      webvpnState.status = 'error';
+      webvpnState.lastCheckedAt = formatTimestamp();
+      webvpnState.lastHttpStatus = null;
+      webvpnState.lastMessage = `保活连接失败: ${err.code || err.message}`;
+      emitLog({
+        method: 'KEEPALIVE',
+        path: '/',
+        model: '-',
+        status: 502,
+        durationMs,
+        kind: 'keepalive',
+      });
+      broadcastStatus();
+      resolve({ ...webvpnState });
+    });
+
+    req.end();
+  });
+}
+
+function resetKeepaliveTimer() {
+  if (keepaliveTimer) {
+    clearInterval(keepaliveTimer);
+    keepaliveTimer = null;
+  }
+  if (config.keepaliveMinutes > 0) {
+    keepaliveTimer = setInterval(() => {
+      if (getActiveWebvpnCookie() || isWebvpnUpstream()) {
+        runKeepaliveCheck().catch(() => {});
+      }
+    }, config.keepaliveMinutes * 60 * 1000);
+    keepaliveTimer.unref();
+  }
+}
+
+// ---------------- 转发桥核心服务 ----------------
+
+function extractBridgeAuthToken(req, pathname) {
+  const auth = req.headers.authorization;
+  if (typeof auth === 'string') {
+    const match = auth.match(/^Bearer\s+(.+)$/i);
+    if (match) return match[1].trim();
+  }
+  if (pathname === '/v1/messages' && config.allowXApiKey) {
+    const xKey = req.headers['x-api-key'];
+    if (typeof xKey === 'string' && xKey.trim()) return xKey.trim();
+  }
+  return '';
+}
+
+async function handleBridgeRequest(req, res) {
+  const started = Date.now();
+  const reqUrl = new URL(req.url || '/', 'http://localhost');
+  const pathname = reqUrl.pathname;
+  const method = (req.method || 'GET').toUpperCase();
+
+  // 1. 免鉴权健康检查
+  if (method === 'GET' && pathname === '/health') {
+    return sendJson(res, 200, { ok: true });
+  }
+
+  // 2. 路由白名单：仅放行 3 个 POST 接口
+  if (method !== 'POST' || !ALLOWED_BRIDGE_POST_PATHS.has(pathname)) {
+    const durationMs = Date.now() - started;
+    emitLog({ method, path: pathname, model: '-', status: 404, durationMs });
+    return sendJson(res, 404, { error: { type: 'not_found', message: 'Not Found' } });
+  }
+
+  // 3. Bearer Token 鉴权
+  const presentedToken = extractBridgeAuthToken(req, pathname);
+  if (!safeTokenEqual(presentedToken, config.bridgeToken)) {
+    const durationMs = Date.now() - started;
+    metrics.totalRequests += 1;
+    metrics.errorRequests += 1;
+    emitLog({ method, path: pathname, model: '-', status: 401, durationMs });
+    broadcastStatus();
+    return sendJson(res, 401, {
+      error: { type: 'unauthorized', message: 'Invalid or missing bearer token' },
+    });
+  }
+
+  // 4. 读取原始请求体并提取脱敏模型名
+  let rawBody;
+  try {
+    rawBody = await readRawBody(req);
+  } catch (err) {
+    const status = err.code === 'PAYLOAD_TOO_LARGE' ? 413 : 400;
+    const durationMs = Date.now() - started;
+    metrics.totalRequests += 1;
+    metrics.errorRequests += 1;
+    emitLog({ method, path: pathname, model: '-', status, durationMs });
+    broadcastStatus();
+    return sendJson(res, status, { error: { type: 'bad_request', message: err.message } });
+  }
+
+  let model = '-';
+  try {
+    if (rawBody.length > 0) {
+      const parsed = JSON.parse(rawBody.toString('utf8'));
+      model = sanitizeModelName(parsed?.model);
+    }
+  } catch {
+    model = '-';
+  }
+
+  if (!config.ai4sApiKey) {
+    const durationMs = Date.now() - started;
+    metrics.totalRequests += 1;
+    metrics.errorRequests += 1;
+    emitLog({ method, path: pathname, model, status: 503, durationMs });
+    broadcastStatus();
+    return sendJson(res, 503, {
+      error: {
+        type: 'not_configured',
+        message: '尚未配置AI4S_API_KEY，请在本地控制台或.env中填写',
+      },
+    });
+  }
+
+  // 5. 构造上游请求
+  let targetUrl;
+  try {
+    targetUrl = new URL(`${config.upstreamBaseUrl}${pathname}${reqUrl.search}`);
+  } catch {
+    const durationMs = Date.now() - started;
+    metrics.totalRequests += 1;
+    metrics.errorRequests += 1;
+    emitLog({ method, path: pathname, model, status: 502, durationMs });
+    broadcastStatus();
+    return sendJson(res, 502, {
+      error: { type: 'invalid_upstream', message: 'Invalid UPSTREAM_BASE_URL' },
+    });
+  }
+
+  const outHeaders = {};
+  for (const [k, v] of Object.entries(req.headers)) {
+    const lower = k.toLowerCase();
+    if (
+      HOP_BY_HOP_HEADERS.has(lower) ||
+      lower === 'host' ||
+      lower === 'authorization' ||
+      lower === 'x-api-key' ||
+      lower === 'cookie' ||
+      lower === 'accept-encoding' ||
+      lower === 'content-length'
+    ) {
+      continue;
+    }
+    if (v !== undefined) outHeaders[lower] = v;
+  }
+
+  outHeaders.host = targetUrl.host;
+  outHeaders.authorization = `Bearer ${config.ai4sApiKey}`;
+  outHeaders['accept-encoding'] = 'identity';
+  outHeaders['content-length'] = String(rawBody.length);
+
+  const webvpnCookie = getActiveWebvpnCookie();
+  if (webvpnCookie) {
+    outHeaders.cookie = webvpnCookie;
+  }
+
+  const clientMod = targetUrl.protocol === 'https:' ? https : http;
+  let finished = false;
+
+  const finalizeMetric = (status) => {
+    if (finished) return;
+    finished = true;
+    const durationMs = Date.now() - started;
+    metrics.totalRequests += 1;
+    metrics.totalLatencyMs += durationMs;
+    if (status >= 200 && status < 400) {
+      metrics.successRequests += 1;
+    } else {
+      metrics.errorRequests += 1;
+    }
+    emitLog({ method, path: pathname, model, status, durationMs });
+    broadcastStatus();
+  };
+
+  const upstreamReq = clientMod.request(
+    targetUrl,
+    {
+      method: 'POST',
+      headers: outHeaders,
+      timeout: config.upstreamTimeoutMs,
+    },
+    (upstreamRes) => {
+      const upstreamStatus = upstreamRes.statusCode || 502;
+      const upstreamCt = String(upstreamRes.headers['content-type'] || '').toLowerCase();
+
+      // 拦截 WebVPN 重定向或 HTML 登录页，防止向客户端吐登录页 HTML
+      const isRedirect = upstreamStatus >= 300 && upstreamStatus < 400;
+      const isHtmlLogin = upstreamCt.includes('text/html');
+      if (isRedirect || isHtmlLogin) {
+        upstreamRes.destroy();
+        webvpnState.status = 'expired';
+        webvpnState.lastCheckedAt = formatTimestamp();
+        webvpnState.lastHttpStatus = upstreamStatus;
+        webvpnState.lastMessage = isRedirect
+          ? `上游返回重定向 (${upstreamStatus})，WebVPN 会话可能已过期`
+          : `上游返回 HTML 页面 (${upstreamStatus})，WebVPN 会话可能已过期`;
+        finalizeMetric(502);
+        return sendJson(res, 502, {
+          error: {
+            type: 'webvpn_session_expired',
+            message: 'WebVPN会话已过期或被网关拦截，请在本地控制台更新Cookie',
+          },
+        });
+      }
+
+      const respHeaders = {};
+      for (const [k, v] of Object.entries(upstreamRes.headers)) {
+        const lower = k.toLowerCase();
+        if (HOP_BY_HOP_HEADERS.has(lower)) continue;
+        if (v !== undefined) respHeaders[k] = v;
+      }
+
+      if (upstreamCt.includes('text/event-stream')) {
+        respHeaders['cache-control'] = 'no-cache';
+        respHeaders['x-accel-buffering'] = 'no';
+      }
+
+      res.writeHead(upstreamStatus, respHeaders);
+      if (typeof res.flushHeaders === 'function') res.flushHeaders();
+
+      if (pathname === '/v1/responses' && upstreamCt.includes('text/event-stream')) {
+        pipeResponsesWithTailRepair(upstreamRes, res, model, () => finalizeMetric(upstreamStatus), () => {
+          finalizeMetric(502);
+          if (!res.writableEnded) res.end();
+        });
+        return;
+      }
+
+      upstreamRes.pipe(res);
+
+      upstreamRes.on('end', () => {
+        finalizeMetric(upstreamStatus);
+      });
+
+      upstreamRes.on('error', () => {
+        finalizeMetric(502);
+        if (!res.writableEnded) res.end();
+      });
+    }
+  );
+
+  // 注意：Node.js 中 req.on('close') 在读取完请求体后会触发，必须监听 res.on('close') 检测下游真实断开
+  res.on('close', () => {
+    if (!res.writableEnded) {
+      upstreamReq.destroy();
+      finalizeMetric(499);
+    }
+  });
+
+  upstreamReq.on('timeout', () => {
+    upstreamReq.destroy(Object.assign(new Error('Upstream request timeout'), { code: 'ETIMEDOUT' }));
+  });
+
+  upstreamReq.on('error', (err) => {
+    const isTimeout = err.code === 'ETIMEDOUT';
+    finalizeMetric(502);
+    if (!res.headersSent) {
+      sendJson(res, 502, {
+        error: {
+          type: isTimeout ? 'upstream_timeout' : 'upstream_error',
+          message: isTimeout
+            ? `上游请求超时 (${Math.round(config.upstreamTimeoutMs / 1000)}s)`
+            : `上游连接失败 (${err.code || 'ERROR'})`,
+        },
+      });
+    } else if (!res.writableEnded) {
+      res.end();
+    }
+  });
+
+  upstreamReq.end(rawBody);
+}
+
+function pipeResponsesWithTailRepair(upstreamRes, res, fallbackModel, onDone, onErr) {
+  let frameBuf = '';
+  let responseId = '';
+  let responseModel = fallbackModel || '';
+  const completedItems = [];
+  let sawValidCompleted = false;
+  let brokenCompletedTail = '';
+
+  const parseDataJson = (frame) => {
+    const dataLines = frame
+      .split(/\r?\n/)
+      .filter((l) => l.startsWith('data:'))
+      .map((l) => l.slice(5).trimStart());
+    if (dataLines.length === 0) return null;
+    const raw = dataLines.join('\n').trim();
+    if (!raw || raw === '[DONE]') return null;
+    try {
+      return JSON.parse(raw);
+    } catch {
+      return undefined; // invalid / truncated JSON
+    }
+  };
+
+  const processFrame = (frame) => {
+    if (!frame.trim()) return;
+    const isCompletedEvent =
+      /^event:\s*response\.completed\b/m.test(frame) ||
+      frame.includes('"type":"response.completed"');
+    const parsed = parseDataJson(frame);
+
+    if (isCompletedEvent) {
+      if (parsed && typeof parsed === 'object') {
+        sawValidCompleted = true;
+        if (!res.writableEnded) res.write(`${frame}\n\n`);
+      } else {
+        brokenCompletedTail += `\n${frame}`;
+      }
+      return;
+    }
+
+    if (parsed === undefined) {
+      // 末尾可能是不完整的普通帧
+      brokenCompletedTail += `\n${frame}`;
+      return;
+    }
+
+    if (parsed && typeof parsed === 'object') {
+      if (parsed.response?.id && !responseId) responseId = parsed.response.id;
+      if (parsed.response?.model) responseModel = parsed.response.model;
+      if (parsed.type === 'response.output_item.done' && parsed.item) {
+        completedItems.push(parsed.item);
+      }
+    }
+
+    if (!res.writableEnded) res.write(`${frame}\n\n`);
+  };
+
+  upstreamRes.on('data', (chunk) => {
+    frameBuf += chunk.toString('utf8');
+    const parts = frameBuf.split(/\r?\n\r?\n/);
+    frameBuf = parts.pop() ?? '';
+    for (const frame of parts) {
+      processFrame(frame);
+    }
+  });
+
+  upstreamRes.on('end', () => {
+    if (frameBuf.trim()) {
+      processFrame(frameBuf);
+      frameBuf = '';
+    }
+
+    if (!sawValidCompleted && (responseId || completedItems.length > 0)) {
+      const harvest = (name) => {
+        const m = brokenCompletedTail.match(new RegExp(`"${name}":(\\d+)`));
+        return m ? Number(m[1]) : 0;
+      };
+      const inputTokens = harvest('input_tokens');
+      const outputTokens = harvest('output_tokens');
+      const totalTokens = harvest('total_tokens') || inputTokens + outputTokens;
+
+      const synthesized = {
+        type: 'response.completed',
+        sequence_number: 999,
+        response: {
+          id: responseId || `resp_${Date.now()}`,
+          object: 'response',
+          status: 'completed',
+          model: responseModel || fallbackModel,
+          output: completedItems,
+          usage: {
+            input_tokens: inputTokens,
+            output_tokens: outputTokens,
+            total_tokens: totalTokens,
+          },
+        },
+      };
+      if (!res.writableEnded) {
+        res.write(`event: response.completed\ndata: ${JSON.stringify(synthesized)}\n\n`);
+      }
+    }
+
+    if (!res.writableEnded) res.end();
+    onDone();
+  });
+
+  upstreamRes.on('error', () => {
+    onErr();
+  });
+}
+
+// ---------------- Clash Verge 规则检测 ----------------
+
+function getClashRulesStatus() {
+  const appData = process.env.APPDATA || '';
+  const mergePath = appData
+    ? path.join(appData, 'io.github.clash-verge-rev.clash-verge-rev', 'profiles', 'Merge.yaml')
+    : '';
+  let exists = false;
+  let configured = false;
+  if (mergePath && fs.existsSync(mergePath)) {
+    exists = true;
+    try {
+      const text = fs.readFileSync(mergePath, 'utf8');
+      configured = text.includes('hfut.edu.cn') && text.includes('172.31.243.207');
+    } catch {
+      configured = false;
+    }
+  }
+  return {
+    mergePath,
+    exists,
+    configured,
+    snippet: CLASH_RULES_SNIPPET,
+  };
+}
+
+// ---------------- cURL 解析 & Wengine 映射估算 ----------------
+
+function parseCurlInput(raw) {
+  const text = String(raw || '').trim();
+  if (!text) {
+    throw new Error('请输入从浏览器复制的 Copy as cURL 内容或 URL');
+  }
+
+  // 合并 bash \ 换行和 PowerShell ` 换行
+  const normalized = text
+    .replace(/\\\r?\n\s*/g, ' ')
+    .replace(/`\r?\n\s*/g, ' ')
+    .replace(/\^\r?\n\s*/g, ' ');
+
+  let extractedUrl = '';
+  const urlMatches = normalized.match(/https?:\/\/[^\s'"`]+/gi);
+  if (urlMatches && urlMatches.length > 0) {
+    extractedUrl = urlMatches[0].replace(/['"`]+$/, '');
+  }
+
+  let baseUrl = '';
+  if (extractedUrl) {
+    const u = new URL(extractedUrl);
+    const wengineMatch = u.pathname.match(/^(\/(?:https?|http-\d+)\/[0-9a-fA-F]+)/);
+    if (wengineMatch) {
+      baseUrl = `${u.origin}${wengineMatch[1]}`;
+    } else {
+      baseUrl = u.origin;
+    }
+  }
+
+  let cookie = '';
+  const cookieHeaderMatch =
+    normalized.match(/(?:-H|--header)\s+['"]cookie\s*:\s*([^'"]+)['"]/i) ||
+    normalized.match(/(?:-b|--cookie)\s+['"]([^'"]+)['"]/i) ||
+    normalized.match(/New-Object\s+System\.Net\.Cookie\("([^"]+)"\s*,\s*"([^"]+)"/i);
+
+  if (cookieHeaderMatch) {
+    if (cookieHeaderMatch[2] !== undefined) {
+      cookie = `${cookieHeaderMatch[1]}=${cookieHeaderMatch[2]}`;
+    } else {
+      cookie = cookieHeaderMatch[1];
+    }
+  } else {
+    const ticketMatch = normalized.match(/wengine_vpn_ticketwebvpn_hfut_edu_cn=([a-zA-Z0-9._-]+)/);
+    if (ticketMatch) {
+      cookie = `wengine_vpn_ticketwebvpn_hfut_edu_cn=${ticketMatch[1]}`;
+    }
+  }
+
+  cookie = normalizeCookie(cookie);
+
+  return {
+    upstreamBaseUrl: baseUrl,
+    webvpnCookie: cookie,
+    hasUrl: Boolean(baseUrl),
+    hasCookie: Boolean(cookie),
+  };
+}
+
+function computeDefaultWengineUrl(target = 'http://172.31.243.207') {
+  const u = new URL(target);
+  const key = Buffer.from('wrdvpnisthebest!', 'utf8');
+  const iv = Buffer.from('wrdvpnisthebest!', 'utf8');
+  const cipher = crypto.createCipheriv('aes-128-cfb', key, iv);
+  const encrypted = Buffer.concat([cipher.update(u.host, 'utf8'), cipher.final()]);
+  const proto = u.protocol.replace(':', '');
+  const prefixHex = iv.toString('hex');
+  return `https://webvpn.hfut.edu.cn/${proto}/${prefixHex}${encrypted.toString('hex')}`;
+}
+
+// ---------------- 本地管理前端服务 ----------------
+
+function getPublicStatus() {
+  const avgLatencyMs =
+    metrics.totalRequests > 0 ? Math.round(metrics.totalLatencyMs / metrics.totalRequests) : 0;
+  const activeCookie = getActiveWebvpnCookie();
+
+  return {
+    bridge: {
+      host: config.bridgeHost,
+      port: config.bridgePort,
+      localUrl: `http://${config.bridgeHost}:${config.bridgePort}`,
+      tailscaleUrl: config.tailscalePublicUrl,
+      startedAt: metrics.startedAt,
+      mode: isWebvpnUpstream() ? 'webvpn' : 'direct',
+    },
+    config: {
+      upstreamBaseUrl: config.upstreamBaseUrl,
+      ai4sApiKeySet: Boolean(config.ai4sApiKey),
+      ai4sApiKeyMasked: maskSecret(config.ai4sApiKey),
+      bridgeTokenSet: Boolean(config.bridgeToken),
+      bridgeTokenMasked: maskSecret(config.bridgeToken),
+      webvpnCookieSet: Boolean(activeCookie),
+      webvpnCookieMasked: maskSecret(activeCookie),
+      keepaliveMinutes: config.keepaliveMinutes,
+      upstreamTimeoutMs: config.upstreamTimeoutMs,
+      allowXApiKey: config.allowXApiKey,
+      tailscalePublicUrl: config.tailscalePublicUrl,
+    },
+    webvpn: { ...webvpnState },
+    metrics: {
+      totalRequests: metrics.totalRequests,
+      successRequests: metrics.successRequests,
+      errorRequests: metrics.errorRequests,
+      avgLatencyMs,
+    },
+    clash: getClashRulesStatus(),
+  };
+}
+
+function isAllowedLocalHostHeader(hostHeader) {
+  if (typeof hostHeader !== 'string') return false;
+  return /^(127\.0\.0\.1|localhost)(:\d+)?$/i.test(hostHeader.trim());
+}
+
+function isAllowedLocalOrigin(originHeader) {
+  if (!originHeader) return true;
+  return /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/i.test(originHeader.trim());
+}
+
+function requestLocalJson({ url, method = 'POST', headers = {}, body = null, timeout = 60000 }) {
+  return new Promise((resolve, reject) => {
+    const parsed = new URL(url);
+    const mod = parsed.protocol === 'https:' ? https : http;
+    const req = mod.request(
+      parsed,
+      { method, headers, timeout },
+      (res) => {
+        const chunks = [];
+        res.on('data', (c) => chunks.push(c));
+        res.on('end', () => {
+          resolve({
+            status: res.statusCode || 0,
+            headers: res.headers,
+            text: Buffer.concat(chunks).toString('utf8'),
+          });
+        });
+      }
+    );
+    req.on('timeout', () => req.destroy(new Error('Request timeout')));
+    req.on('error', reject);
+    if (body !== null) req.write(body);
+    req.end();
+  });
+}
+
+function extractReplyPreview(text) {
+  try {
+    const j = JSON.parse(text);
+    const content =
+      j?.choices?.[0]?.message?.content ??
+      j?.content?.[0]?.text ??
+      j?.output_text ??
+      j?.error?.message ??
+      '';
+    return String(content).slice(0, 120);
+  } catch {
+    return text.slice(0, 120);
+  }
+}
+
+async function runAcceptanceTest(type, model = 'Qwen3.8-Flash', message = '你好') {
+  const started = Date.now();
+  const payload = JSON.stringify({
+    model,
+    messages: [{ role: 'user', content: message }],
+    stream: false,
+    max_tokens: 64,
+  });
+  const bridgeUrl = `http://${config.bridgeHost}:${config.bridgePort}`;
+
+  try {
+    if (type === 'direct') {
+      if (!config.ai4sApiKey) {
+        return { type, ok: false, status: 0, durationMs: 0, detail: '未配置 AI4S_API_KEY' };
+      }
+      const headers = {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${config.ai4sApiKey}`,
+        'Accept-Encoding': 'identity',
+      };
+      const cookie = getActiveWebvpnCookie();
+      if (cookie) headers.Cookie = cookie;
+
+      const r = await requestLocalJson({
+        url: `${config.upstreamBaseUrl}/v1/chat/completions`,
+        headers,
+        body: payload,
+        timeout: 60000,
+      });
+      const ct = String(r.headers['content-type'] || '').toLowerCase();
+      const ok = r.status >= 200 && r.status < 300 && !ct.includes('text/html');
+      return {
+        type,
+        ok,
+        status: r.status,
+        durationMs: Date.now() - started,
+        detail: ct.includes('text/html') ? '上游返回 HTML 登录页（WebVPN未登录或过期）' : extractReplyPreview(r.text),
+      };
+    }
+
+    if (type === 'bridge') {
+      const r = await requestLocalJson({
+        url: `${bridgeUrl}/v1/chat/completions`,
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${config.bridgeToken}`,
+        },
+        body: payload,
+        timeout: 60000,
+      });
+      return {
+        type,
+        ok: r.status >= 200 && r.status < 300,
+        status: r.status,
+        durationMs: Date.now() - started,
+        detail: extractReplyPreview(r.text),
+      };
+    }
+
+    if (type === 'noauth') {
+      const r = await requestLocalJson({
+        url: `${bridgeUrl}/v1/chat/completions`,
+        headers: { 'Content-Type': 'application/json' },
+        body: payload,
+        timeout: 10000,
+      });
+      return {
+        type,
+        ok: r.status === 401,
+        status: r.status,
+        durationMs: Date.now() - started,
+        detail: r.status === 401 ? '已正确拒绝未鉴权请求 (401)' : `预期 401，实际 ${r.status}`,
+      };
+    }
+
+    if (type === 'notfound') {
+      const r = await requestLocalJson({
+        url: `${bridgeUrl}/v1/models`,
+        method: 'GET',
+        timeout: 10000,
+      });
+      return {
+        type,
+        ok: r.status === 404,
+        status: r.status,
+        durationMs: Date.now() - started,
+        detail: r.status === 404 ? '未开放路径已正确拦截 (404)' : `预期 404，实际 ${r.status}`,
+      };
+    }
+
+    return { type, ok: false, status: 400, durationMs: 0, detail: '未知测试类型' };
+  } catch (err) {
+    return {
+      type,
+      ok: false,
+      status: 502,
+      durationMs: Date.now() - started,
+      detail: err.message,
+    };
+  }
+}
+
+async function handleAdminStreamTest(req, res) {
+  let bodyJson = {};
+  try {
+    const raw = await readRawBody(req, 1024 * 1024);
+    if (raw.length > 0) bodyJson = JSON.parse(raw.toString('utf8'));
+  } catch {
+    return sendJson(res, 400, { error: 'Invalid JSON body' });
+  }
+
+  const model = sanitizeModelName(bodyJson.model || 'Qwen3.8-Flash');
+  const message = typeof bodyJson.message === 'string' && bodyJson.message ? bodyJson.message : '你好';
+  const payload = JSON.stringify({
+    model,
+    messages: [{ role: 'user', content: message }],
+    stream: true,
+    max_tokens: 128,
+  });
+
+  res.writeHead(200, {
+    'Content-Type': 'text/event-stream; charset=utf-8',
+    'Cache-Control': 'no-cache',
+    Connection: 'keep-alive',
+  });
+  if (typeof res.flushHeaders === 'function') res.flushHeaders();
+
+  const started = Date.now();
+  let lastChunkAt = started;
+  let chunkIndex = 0;
+
+  const targetUrl = new URL(`http://${config.bridgeHost}:${config.bridgePort}/v1/chat/completions`);
+  const upstreamReq = http.request(
+    targetUrl,
+    {
+      method: 'POST',
+      timeout: 60000,
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${config.bridgeToken}`,
+        'Accept-Encoding': 'identity',
+        'Content-Length': String(Buffer.byteLength(payload)),
+      },
+    },
+    (upstreamRes) => {
+      const status = upstreamRes.statusCode || 502;
+      if (status < 200 || status >= 300) {
+        const errChunks = [];
+        upstreamRes.on('data', (c) => errChunks.push(c));
+        upstreamRes.on('end', () => {
+          const msg = Buffer.concat(errChunks).toString('utf8').slice(0, 300);
+          res.write(`event: fail\ndata: ${JSON.stringify({ status, message: msg })}\n\n`);
+          res.end();
+        });
+        return;
+      }
+
+      let lineBuf = '';
+      upstreamRes.on('data', (chunk) => {
+        lineBuf += chunk.toString('utf8');
+        const lines = lineBuf.split(/\r?\n/);
+        lineBuf = lines.pop() ?? '';
+
+        for (const line of lines) {
+          const trimmed = line.trim();
+          if (!trimmed.startsWith('data:')) continue;
+          const dataStr = trimmed.slice(5).trim();
+          const now = Date.now();
+          if (dataStr === '[DONE]') {
+            res.write(
+              `event: done\ndata: ${JSON.stringify({ totalMs: now - started, chunks: chunkIndex })}\n\n`
+            );
+            continue;
+          }
+          try {
+            const parsed = JSON.parse(dataStr);
+            const deltaText = extractDeltaText(parsed);
+            chunkIndex += 1;
+            const deltaMs = now - lastChunkAt;
+            lastChunkAt = now;
+            res.write(
+              `event: chunk\ndata: ${JSON.stringify({
+                index: chunkIndex,
+                elapsedMs: now - started,
+                deltaMs,
+                text: deltaText,
+              })}\n\n`
+            );
+          } catch {
+            // 忽略非 JSON 心跳行
+          }
+        }
+      });
+
+      upstreamRes.on('end', () => {
+        const now = Date.now();
+        res.write(`event: end\ndata: ${JSON.stringify({ totalMs: now - started, chunks: chunkIndex })}\n\n`);
+        res.end();
+      });
+    }
+  );
+
+  res.on('close', () => {
+    if (!res.writableEnded) upstreamReq.destroy();
+  });
+
+  upstreamReq.on('error', (err) => {
+    if (!res.writableEnded) {
+      res.write(`event: fail\ndata: ${JSON.stringify({ status: 502, message: err.message })}\n\n`);
+      res.end();
+    }
+  });
+
+  upstreamReq.end(payload);
+}
+
+function extractDeltaText(parsed) {
+  const delta = parsed?.choices?.[0]?.delta;
+  if (delta) {
+    return `${delta.content || ''}${delta.reasoning_content || ''}${delta.reasoning || ''}`;
+  }
+  return parsed?.delta?.text || '';
+}
+
+async function runBenchmarkTest({
+  model = 'Qwen3.8-Flash',
+  prompt = '请用大约200字介绍合肥工业大学的历史、学科特色与校园文化。',
+  maxTokens = 360,
+} = {}) {
+  const safeModel = sanitizeModelName(model || 'Qwen3.8-Flash');
+  const safeMaxTokens = Math.min(1024, Math.max(16, Number(maxTokens) || 360));
+  const payload = JSON.stringify({
+    model: safeModel,
+    messages: [{ role: 'user', content: String(prompt || '请用大约200字介绍合肥工业大学的历史、学科特色与校园文化。') }],
+    stream: true,
+    max_tokens: safeMaxTokens,
+    stream_options: { include_usage: true },
+  });
+
+  const started = Date.now();
+  let ttftMs = null;
+  let lastChunkAt = null;
+  let chunks = 0;
+  let totalChars = 0;
+  let charsAfterBurst = 0;
+  let chunksAfterBurst = 0;
+  let usageCompletionTokens = null;
+  let preview = '';
+
+  return new Promise((resolve) => {
+    const targetUrl = new URL(`http://${config.bridgeHost}:${config.bridgePort}/v1/chat/completions`);
+    const req = http.request(
+      targetUrl,
+      {
+        method: 'POST',
+        timeout: Math.min(config.upstreamTimeoutMs, 120000),
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${config.bridgeToken}`,
+          'Accept-Encoding': 'identity',
+          'Content-Length': String(Buffer.byteLength(payload)),
+        },
+      },
+      (res) => {
+        const status = res.statusCode || 502;
+        if (status < 200 || status >= 300) {
+          const errChunks = [];
+          res.on('data', (c) => errChunks.push(c));
+          res.on('end', () => {
+            const rawErr = Buffer.concat(errChunks).toString('utf8');
+            resolve({
+              ok: false,
+              model: safeModel,
+              status,
+              ttftMs: null,
+              totalMs: Date.now() - started,
+              genMs: 0,
+              completionTokens: 0,
+              tokensEstimated: false,
+              bufferedBurst: false,
+              genTps: null,
+              overallTps: 0,
+              chunks: 0,
+              preview: '',
+              error: extractReplyPreview(rawErr) || `HTTP ${status}`,
+            });
+          });
+          return;
+        }
+
+        let lineBuf = '';
+        res.on('data', (chunk) => {
+          lineBuf += chunk.toString('utf8');
+          const lines = lineBuf.split(/\r?\n/);
+          lineBuf = lines.pop() ?? '';
+
+          for (const line of lines) {
+            const trimmed = line.trim();
+            if (!trimmed.startsWith('data:')) continue;
+            const dataStr = trimmed.slice(5).trim();
+            if (dataStr === '[DONE]') continue;
+            try {
+              const parsed = JSON.parse(dataStr);
+              if (parsed?.usage?.completion_tokens != null) {
+                usageCompletionTokens = Number(parsed.usage.completion_tokens);
+              }
+              const deltaText = extractDeltaText(parsed);
+              if (deltaText) {
+                const elapsed = Date.now() - started;
+                if (ttftMs === null) {
+                  ttftMs = elapsed;
+                }
+                lastChunkAt = elapsed;
+                chunks += 1;
+                totalChars += deltaText.length;
+                if (elapsed > ttftMs + 40) {
+                  chunksAfterBurst += 1;
+                  charsAfterBurst += deltaText.length;
+                }
+                if (preview.length < 80) {
+                  preview += deltaText;
+                }
+              }
+            } catch {
+              // 忽略非 JSON 行
+            }
+          }
+        });
+
+        res.on('end', () => {
+          const totalMs = Math.max(1, Date.now() - started);
+          const genMs = ttftMs === null || lastChunkAt === null ? 0 : Math.max(0, lastChunkAt - ttftMs);
+          const hasExactUsage = Number.isFinite(usageCompletionTokens) && usageCompletionTokens > 0;
+          const completionTokens = hasExactUsage
+            ? usageCompletionTokens
+            : Math.max(chunks, Math.round(totalChars * 0.65));
+
+          const bufferedBurst = genMs < 150 || chunksAfterBurst < 3;
+          let genTps = null;
+          if (chunks > 0 && !bufferedBurst) {
+            const postBurstTokens = hasExactUsage
+              ? Math.max(1, Math.round(completionTokens * (charsAfterBurst / Math.max(1, totalChars))))
+              : Math.max(chunksAfterBurst, Math.round(charsAfterBurst * 0.65));
+            genTps = Number((postBurstTokens / (genMs / 1000)).toFixed(2));
+          }
+          const overallTps = chunks > 0 ? Number((completionTokens / (totalMs / 1000)).toFixed(2)) : 0;
+
+          resolve({
+            ok: chunks > 0,
+            model: safeModel,
+            status,
+            ttftMs,
+            totalMs,
+            genMs,
+            completionTokens,
+            tokensEstimated: !hasExactUsage,
+            bufferedBurst,
+            genTps,
+            overallTps,
+            chunks,
+            preview: preview.slice(0, 80),
+            error: chunks > 0 ? '' : '上游未返回有效流式内容',
+          });
+        });
+
+        res.on('error', (err) => {
+          resolve({
+            ok: false,
+            model: safeModel,
+            status: 502,
+            ttftMs,
+            totalMs: Date.now() - started,
+            genMs: 0,
+            completionTokens: 0,
+            tokensEstimated: false,
+            bufferedBurst: false,
+            genTps: null,
+            overallTps: 0,
+            chunks,
+            preview: preview.slice(0, 80),
+            error: err.message,
+          });
+        });
+      }
+    );
+
+    req.on('timeout', () => {
+      req.destroy(new Error('Benchmark timeout'));
+    });
+
+    req.on('error', (err) => {
+      resolve({
+        ok: false,
+        model: safeModel,
+        status: 502,
+        ttftMs: null,
+        totalMs: Date.now() - started,
+        genMs: 0,
+        completionTokens: 0,
+        tokensEstimated: false,
+        genTps: 0,
+        overallTps: 0,
+        chunks: 0,
+        preview: '',
+        error: err.message,
+      });
+    });
+
+    req.end(payload);
+  });
+}
+
+const MIME_TYPES = {
+  '.html': 'text/html; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+};
+
+function serveStaticFile(res, reqPath) {
+  const safePath = reqPath === '/' ? '/index.html' : reqPath;
+  const resolved = path.resolve(PUBLIC_DIR, `.${safePath}`);
+  if (!resolved.startsWith(PUBLIC_DIR)) {
+    return sendJson(res, 403, { error: 'Forbidden' });
+  }
+  if (!fs.existsSync(resolved) || fs.statSync(resolved).isDirectory()) {
+    return sendJson(res, 404, { error: 'Not Found' });
+  }
+  const ext = path.extname(resolved).toLowerCase();
+  res.writeHead(200, {
+    'Content-Type': MIME_TYPES[ext] || 'application/octet-stream',
+    'Cache-Control': 'no-store',
+  });
+  fs.createReadStream(resolved).pipe(res);
+}
+
+async function handleAdminRequest(req, res) {
+  if (!isAllowedLocalHostHeader(req.headers.host)) {
+    return sendJson(res, 403, { error: 'Forbidden Host' });
+  }
+
+  const method = (req.method || 'GET').toUpperCase();
+  if (method !== 'GET' && method !== 'HEAD' && !isAllowedLocalOrigin(req.headers.origin)) {
+    return sendJson(res, 403, { error: 'Forbidden Origin' });
+  }
+
+  const reqUrl = new URL(req.url || '/', 'http://127.0.0.1');
+  const pathname = reqUrl.pathname;
+
+  if (method === 'GET' && pathname === '/api/status') {
+    return sendJson(res, 200, getPublicStatus());
+  }
+
+  if (method === 'GET' && pathname === '/api/logs') {
+    return sendJson(res, 200, { logs });
+  }
+
+  if (method === 'GET' && pathname === '/api/clash-rules') {
+    return sendJson(res, 200, getClashRulesStatus());
+  }
+
+  if (method === 'GET' && pathname === '/api/events') {
+    res.writeHead(200, {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-cache',
+      Connection: 'keep-alive',
+    });
+    res.write(`event: status\ndata: ${JSON.stringify(getPublicStatus())}\n\n`);
+    sseClients.add(res);
+    req.on('close', () => sseClients.delete(res));
+    return;
+  }
+
+  if (method === 'POST' && pathname === '/api/config') {
+    try {
+      const raw = await readRawBody(req, 1024 * 1024);
+      const patch = raw.length > 0 ? JSON.parse(raw.toString('utf8')) : {};
+      saveConfigPatch(patch);
+      emitLog({ method: 'SYSTEM', path: '/api/config', model: '-', status: 200, durationMs: 0, kind: 'system' });
+      broadcastStatus();
+      return sendJson(res, 200, { ok: true, status: getPublicStatus() });
+    } catch (err) {
+      return sendJson(res, 400, { ok: false, error: err.message });
+    }
+  }
+
+  if (method === 'POST' && pathname === '/api/generate-token') {
+    try {
+      const raw = await readRawBody(req, 65536);
+      const body = raw.length > 0 ? JSON.parse(raw.toString('utf8')) : {};
+      const token = `ai4s_${crypto.randomBytes(32).toString('hex')}`;
+      if (body.save !== false) {
+        saveConfigPatch({ bridgeToken: token });
+        broadcastStatus();
+      }
+      return sendJson(res, 200, { ok: true, token });
+    } catch (err) {
+      return sendJson(res, 400, { ok: false, error: err.message });
+    }
+  }
+
+  if (method === 'POST' && pathname === '/api/parse-curl') {
+    try {
+      const raw = await readRawBody(req, 512 * 1024);
+      const body = raw.length > 0 ? JSON.parse(raw.toString('utf8')) : {};
+      const parsed = parseCurlInput(body.curl || '');
+      return sendJson(res, 200, { ok: true, ...parsed });
+    } catch (err) {
+      return sendJson(res, 400, { ok: false, error: err.message });
+    }
+  }
+
+  if (method === 'POST' && pathname === '/api/wengine-encode') {
+    try {
+      const raw = await readRawBody(req, 65536);
+      const body = raw.length > 0 ? JSON.parse(raw.toString('utf8')) : {};
+      const url = computeDefaultWengineUrl(body.target || 'http://172.31.243.207');
+      return sendJson(res, 200, { ok: true, url });
+    } catch (err) {
+      return sendJson(res, 400, { ok: false, error: err.message });
+    }
+  }
+
+  if (method === 'POST' && pathname === '/api/keepalive') {
+    const result = await runKeepaliveCheck();
+    return sendJson(res, 200, { ok: true, webvpn: result });
+  }
+
+  if (method === 'POST' && pathname === '/api/test/acceptance') {
+    try {
+      const raw = await readRawBody(req, 65536);
+      const body = raw.length > 0 ? JSON.parse(raw.toString('utf8')) : {};
+      const result = await runAcceptanceTest(
+        body.type || 'bridge',
+        sanitizeModelName(body.model || 'Qwen3.8-Flash'),
+        typeof body.message === 'string' && body.message ? body.message : '你好'
+      );
+      return sendJson(res, 200, result);
+    } catch (err) {
+      return sendJson(res, 400, { ok: false, detail: err.message });
+    }
+  }
+
+  if (method === 'POST' && pathname === '/api/test/stream') {
+    return handleAdminStreamTest(req, res);
+  }
+
+  if (method === 'POST' && pathname === '/api/test/benchmark') {
+    try {
+      const raw = await readRawBody(req, 65536);
+      const body = raw.length > 0 ? JSON.parse(raw.toString('utf8')) : {};
+      const result = await runBenchmarkTest({
+        model: body.model,
+        prompt: body.prompt,
+        maxTokens: body.maxTokens,
+      });
+      return sendJson(res, 200, result);
+    } catch (err) {
+      return sendJson(res, 400, { ok: false, error: err.message });
+    }
+  }
+
+  if (method === 'GET') {
+    return serveStaticFile(res, pathname);
+  }
+
+  return sendJson(res, 404, { error: 'Not Found' });
+}
+
+// ---------------- 启动与优雅退出 ----------------
+
+const bridgeServer = http.createServer((req, res) => {
+  handleBridgeRequest(req, res).catch((err) => {
+    console.error('[Bridge Error]', err.message);
+    if (!res.headersSent) {
+      sendJson(res, 500, { error: { type: 'internal_error', message: 'Internal Server Error' } });
+    } else if (!res.writableEnded) {
+      res.end();
+    }
+  });
+});
+
+const adminServer = http.createServer((req, res) => {
+  handleAdminRequest(req, res).catch((err) => {
+    console.error('[Admin Error]', err.message);
+    if (!res.headersSent) {
+      sendJson(res, 500, { error: 'Internal Server Error' });
+    } else if (!res.writableEnded) {
+      res.end();
+    }
+  });
+});
+
+bridgeServer.requestTimeout = 0;
+bridgeServer.headersTimeout = 60000;
+
+process.on('uncaughtException', (err) => {
+  console.error('[UncaughtException]', err.message);
+});
+
+process.on('unhandledRejection', (reason) => {
+  console.error('[UnhandledRejection]', reason instanceof Error ? reason.message : String(reason));
+});
+
+let serversStarted = 0;
+function onServerReady() {
+  serversStarted += 1;
+  if (serversStarted === 2) {
+    console.log(`AI4S Bridge listening on http://${config.bridgeHost}:${config.bridgePort}`);
+    console.log(`Admin Console listening on http://${config.adminHost}:${config.adminPort}`);
+    resetKeepaliveTimer();
+    if (getActiveWebvpnCookie() || isWebvpnUpstream()) {
+      runKeepaliveCheck().catch(() => {});
+    }
+  }
+}
+
+bridgeServer.listen(config.bridgePort, config.bridgeHost, onServerReady);
+adminServer.listen(config.adminPort, config.adminHost, onServerReady);
+
+function shutdown() {
+  if (keepaliveTimer) clearInterval(keepaliveTimer);
+  for (const client of sseClients) {
+    try {
+      client.end();
+    } catch {
+      // ignore
+    }
+  }
+  bridgeServer.close(() => {});
+  adminServer.close(() => {});
+  setTimeout(() => process.exit(0), 500).unref();
+}
+
+process.on('SIGINT', shutdown);
+process.on('SIGTERM', shutdown);

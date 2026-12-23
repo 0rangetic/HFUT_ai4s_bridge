@@ -1,0 +1,363 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>合工大AI4S API转发桥控制台</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-badge">AI4S</div>
+        <div>
+          <h1>合工大AI4S API转发桥控制台</h1>
+          <p class="subtitle">仅本机回环访问·WebVPN会话保活与热更新·SSE零缓冲透传</p>
+        </div>
+      </div>
+      <div class="topbar-actions">
+        <span id="bridgeBadge" class="pill pill-ok">桥服务运行中</span>
+        <span id="webvpnBadge" class="pill pill-muted">WebVPN未检测</span>
+        <a class="btn btn-ghost" href="https://webvpn.hfut.edu.cn/" target="_blank" rel="noreferrer">打开合工大WebVPN</a>
+        <button id="btnKeepalive" class="btn btn-secondary" type="button">立即保活检测</button>
+        <button id="btnRefresh" class="btn btn-ghost" type="button">刷新状态</button>
+      </div>
+    </header>
+
+    <section class="kpi-grid">
+      <article class="kpi-card">
+        <div class="kpi-label">Tailscale HTTPS接入地址</div>
+        <div class="kpi-value-row">
+          <code id="kpiTailscaleUrl" class="kpi-code">https://your-node.tailxxxxx.ts.net:8443</code>
+          <button class="btn-mini copy-btn" data-copy-target="kpiTailscaleUrl" type="button">复制</button>
+        </div>
+        <div id="kpiBridgeMode" class="kpi-sub">本机回环:18433→Tailscale 8443</div>
+      </article>
+
+      <article class="kpi-card">
+        <div class="kpi-label">WebVPN会话状态</div>
+        <div id="kpiWebvpnStatus" class="kpi-value">未检测</div>
+        <div id="kpiWebvpnMeta" class="kpi-sub">等待检测</div>
+      </article>
+
+      <article class="kpi-card">
+        <div class="kpi-label">转发请求统计</div>
+        <div id="kpiRequests" class="kpi-value">0次</div>
+        <div id="kpiSuccessRate" class="kpi-sub">成功率--</div>
+      </article>
+
+      <article class="kpi-card">
+        <div class="kpi-label">平均响应耗时</div>
+        <div id="kpiLatency" class="kpi-value">0 ms</div>
+        <div id="kpiSecretsState" class="kpi-sub">密钥状态检测中</div>
+      </article>
+    </section>
+
+    <main class="main-grid">
+      <!-- 1. 配置与WebVPN热更新 -->
+      <section class="card">
+        <div class="card-head">
+          <h2>配置与WebVPN热更新</h2>
+          <span id="cookieBadge" class="pill pill-muted">Cookie未配置</span>
+        </div>
+
+        <div class="curl-box">
+          <label for="curlInput" class="field-label">
+            快速导入：在浏览器打开WebVPN下的AI4S页面，F12复制任意请求的<code>Copy as cURL</code>粘贴到此处
+          </label>
+          <textarea id="curlInput" rows="3" placeholder="粘贴 curl 'https://webvpn.hfut.edu.cn/http/...' -H 'cookie: wengine_vpn_ticketwebvpn_hfut_edu_cn=...'"></textarea>
+          <div class="row-actions">
+            <button id="btnParseCurl" class="btn btn-primary" type="button">一键解析并填入</button>
+            <button id="btnWengineEstimate" class="btn btn-ghost" type="button">Wengine默认映射估算</button>
+          </div>
+        </div>
+
+        <form id="configForm" class="form-grid">
+          <div class="field">
+            <div class="field-label-row">
+              <label for="upstreamBaseUrl" class="field-label">上游地址(UPSTREAM_BASE_URL)</label>
+              <div class="mode-switch">
+                <button id="btnModeDirect" class="btn-mini" type="button">切回校内直连</button>
+              </div>
+            </div>
+            <input id="upstreamBaseUrl" type="text" placeholder="https://webvpn.hfut.edu.cn/http/..." required />
+          </div>
+
+          <div class="field">
+            <div class="field-label-row">
+              <label for="webvpnCookie" class="field-label">WebVPN Cookie(支持只填ticket值，保存即热生效)</label>
+              <button id="btnClearCookie" class="btn-mini btn-danger-text" type="button">清空Cookie</button>
+            </div>
+            <input id="webvpnCookie" type="password" autocomplete="off" placeholder="留空则保持当前Cookie；也可粘贴新Cookie或ticket" />
+            <div id="webvpnCookieHint" class="field-hint">当前未设置</div>
+          </div>
+
+          <div class="field">
+            <label for="ai4sApiKey" class="field-label">学校AI4S API Key(AI4S_API_KEY)</label>
+            <input id="ai4sApiKey" type="password" autocomplete="off" placeholder="留空则保持当前Key不变" />
+            <div id="ai4sKeyHint" class="field-hint">当前未设置</div>
+          </div>
+
+          <div class="field">
+            <div class="field-label-row">
+              <label for="bridgeToken" class="field-label">客户端转发鉴权Token(BRIDGE_TOKEN)</label>
+              <button id="btnGenToken" class="btn-mini" type="button">随机生成Token</button>
+            </div>
+            <input id="bridgeToken" type="password" autocomplete="off" placeholder="留空则保持当前Token不变" />
+            <div id="bridgeTokenHint" class="field-hint">当前未设置</div>
+          </div>
+
+          <div id="freshTokenBanner" class="token-banner hidden">
+            <span>新生成的BRIDGE_TOKEN（仅显示本次，请复制给客户端）：</span>
+            <code id="freshTokenValue"></code>
+            <button class="btn-mini copy-btn" data-copy-target="freshTokenValue" type="button">复制</button>
+          </div>
+
+          <div class="field-row-2">
+            <div class="field">
+              <label for="keepaliveMinutes" class="field-label">WebVPN保活间隔(分钟，0关闭)</label>
+              <input id="keepaliveMinutes" type="number" min="0" max="120" value="10" />
+            </div>
+            <div class="field checkbox-field">
+              <label class="checkbox-label">
+                <input id="allowXApiKey" type="checkbox" checked />
+                <span><code>/v1/messages</code>同时兼容<code>x-api-key</code></span>
+              </label>
+            </div>
+          </div>
+
+          <div class="row-actions">
+            <button id="btnSaveConfig" class="btn btn-primary" type="submit">保存配置（立即热生效）</button>
+          </div>
+        </form>
+      </section>
+
+      <!-- 2. 客户端侧接入信息 & Clash Verge 规则 -->
+      <section class="stack-col">
+        <section class="card">
+          <div class="card-head">
+            <h2>客户端侧接入配置</h2>
+            <span class="pill pill-ok">Tailscale加密隧道</span>
+          </div>
+          <div class="info-list">
+            <div class="info-item">
+              <span class="info-key">OpenAI兼容Base URL</span>
+              <div class="info-val">
+                <code id="museOpenaiUrl">https://your-node.tailxxxxx.ts.net:8443/v1</code>
+                <button class="btn-mini copy-btn" data-copy-target="museOpenaiUrl" type="button">复制</button>
+              </div>
+            </div>
+            <div class="info-item">
+              <span class="info-key">Anthropic兼容Base URL</span>
+              <div class="info-val">
+                <code id="museAnthropicUrl">https://your-node.tailxxxxx.ts.net:8443</code>
+                <button class="btn-mini copy-btn" data-copy-target="museAnthropicUrl" type="button">复制</button>
+              </div>
+            </div>
+            <div class="info-item">
+              <span class="info-key">Responses接口</span>
+              <div class="info-val">
+                <code id="museResponsesUrl">https://your-node.tailxxxxx.ts.net:8443/v1/responses</code>
+                <button class="btn-mini copy-btn" data-copy-target="museResponsesUrl" type="button">复制</button>
+              </div>
+            </div>
+            <div class="info-item">
+              <span class="info-key">鉴权方式</span>
+              <div class="info-val"><code>Authorization: Bearer &lt;BRIDGE_TOKEN&gt;</code></div>
+            </div>
+            <div class="info-item">
+              <span class="info-key">可用模型</span>
+              <div class="model-tags">
+                <span class="tag">Qwen3.8-Flash</span>
+                <span class="tag">DeepSeek-V4.1-Flash</span>
+                <span class="tag">GLM-5.3</span>
+                <span class="tag">GLM-5.3-Flash</span>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section class="card">
+          <div class="card-head">
+            <h2>Clash Verge直连规则助手</h2>
+            <span id="clashBadge" class="pill pill-muted">检测中</span>
+          </div>
+          <p id="clashDesc" class="field-hint">正在检查Merge.yaml配置...</p>
+          <pre id="clashSnippet" class="code-block"></pre>
+          <div class="row-actions">
+            <button class="btn btn-ghost copy-btn" data-copy-target="clashSnippet" type="button">复制规则片段</button>
+          </div>
+        </section>
+      </section>
+
+      <!-- 3. 5项验收与流式SSE实时测试台 -->
+      <section class="card span-2">
+        <div class="card-head">
+          <h2>5项验收与流式SSE实时测试台</h2>
+          <div class="inline-controls">
+            <select id="testModel">
+              <option value="Qwen3.8-Flash">Qwen3.8-Flash</option>
+              <option value="DeepSeek-V4.1-Flash">DeepSeek-V4.1-Flash</option>
+              <option value="GLM-5.3-Flash">GLM-5.3-Flash</option>
+              <option value="GLM-5.3">GLM-5.3</option>
+            </select>
+            <input id="testMessage" type="text" value="你好" placeholder="测试消息" />
+            <button id="btnRunAllAcceptance" class="btn btn-primary" type="button">一键运行全部5项验收</button>
+          </div>
+        </div>
+
+        <div class="acceptance-grid">
+          <div class="acc-card" data-acc="direct">
+            <div class="acc-head">
+              <strong>1.上游直连非流式</strong>
+              <span class="pill pill-muted" id="accStatus-direct">待测</span>
+            </div>
+            <p class="acc-detail" id="accDetail-direct">验证当前UPSTREAM_BASE_URL与AI4S_API_KEY是否可用</p>
+            <button class="btn-mini run-acc-btn" data-type="direct" type="button">单项运行</button>
+          </div>
+
+          <div class="acc-card" data-acc="bridge">
+            <div class="acc-head">
+              <strong>2.经桥非流式转发</strong>
+              <span class="pill pill-muted" id="accStatus-bridge">待测</span>
+            </div>
+            <p class="acc-detail" id="accDetail-bridge">带BRIDGE_TOKEN经转发桥调用上游</p>
+            <button class="btn-mini run-acc-btn" data-type="bridge" type="button">单项运行</button>
+          </div>
+
+          <div class="acc-card" data-acc="stream">
+            <div class="acc-head">
+              <strong>3.经桥SSE逐块流式</strong>
+              <span class="pill pill-muted" id="accStatus-stream">待测</span>
+            </div>
+            <p class="acc-detail" id="accDetail-stream">实时观测chunk到达时间间隔，确认零缓冲</p>
+            <button class="btn-mini" id="btnRunStreamOnly" type="button">单项运行</button>
+          </div>
+
+          <div class="acc-card" data-acc="noauth">
+            <div class="acc-head">
+              <strong>4.无Token拒绝(401)</strong>
+              <span class="pill pill-muted" id="accStatus-noauth">待测</span>
+            </div>
+            <p class="acc-detail" id="accDetail-noauth">不带Token访问转发服务，确认返回401</p>
+            <button class="btn-mini run-acc-btn" data-type="noauth" type="button">单项运行</button>
+          </div>
+
+          <div class="acc-card" data-acc="notfound">
+            <div class="acc-head">
+              <strong>5.未开放路径拦截(404)</strong>
+              <span class="pill pill-muted" id="accStatus-notfound">待测</span>
+            </div>
+            <p class="acc-detail" id="accDetail-notfound">访问未开放路径/v1/models，确认返回404</p>
+            <button class="btn-mini run-acc-btn" data-type="notfound" type="button">单项运行</button>
+          </div>
+        </div>
+
+        <div class="stream-panel">
+          <div class="stream-col">
+            <div class="field-label">实时流式输出(SSE打字机效果)</div>
+            <div id="streamOutput" class="stream-output">等待运行流式测试...</div>
+          </div>
+          <div class="stream-col">
+            <div class="field-label">分块到达时间线(证明非整体缓冲)</div>
+            <div id="streamTimeline" class="stream-timeline"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 4. 模型TPS测速台 -->
+      <section class="card span-2">
+        <div class="card-head">
+          <h2>全模型TPS测速台</h2>
+          <button id="btnRunBenchAll" class="btn btn-primary" type="button">一键测速全部4个模型</button>
+        </div>
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>模型名称</th>
+                <th>状态</th>
+                <th>首字延迟(TTFT)</th>
+                <th>总耗时</th>
+                <th>输出Token</th>
+                <th>生成TPS(tok/s)</th>
+                <th>综合TPS(tok/s)</th>
+                <th>操作</th>
+              </tr>
+            </thead>
+            <tbody id="benchBody">
+              <tr data-model="DeepSeek-V4.1-Flash">
+                <td><code>DeepSeek-V4.1-Flash</code></td>
+                <td class="bench-status"><span class="pill pill-muted">待测</span></td>
+                <td class="bench-ttft">--</td>
+                <td class="bench-total">--</td>
+                <td class="bench-tokens">--</td>
+                <td class="bench-gentps">--</td>
+                <td class="bench-overalltps">--</td>
+                <td><button class="btn-mini run-bench-btn" data-model="DeepSeek-V4.1-Flash" type="button">测速</button></td>
+              </tr>
+              <tr data-model="GLM-5.3">
+                <td><code>GLM-5.3</code></td>
+                <td class="bench-status"><span class="pill pill-muted">待测</span></td>
+                <td class="bench-ttft">--</td>
+                <td class="bench-total">--</td>
+                <td class="bench-tokens">--</td>
+                <td class="bench-gentps">--</td>
+                <td class="bench-overalltps">--</td>
+                <td><button class="btn-mini run-bench-btn" data-model="GLM-5.3" type="button">测速</button></td>
+              </tr>
+              <tr data-model="GLM-5.3-Flash">
+                <td><code>GLM-5.3-Flash</code></td>
+                <td class="bench-status"><span class="pill pill-muted">待测</span></td>
+                <td class="bench-ttft">--</td>
+                <td class="bench-total">--</td>
+                <td class="bench-tokens">--</td>
+                <td class="bench-gentps">--</td>
+                <td class="bench-overalltps">--</td>
+                <td><button class="btn-mini run-bench-btn" data-model="GLM-5.3-Flash" type="button">测速</button></td>
+              </tr>
+              <tr data-model="Qwen3.8-Flash">
+                <td><code>Qwen3.8-Flash</code></td>
+                <td class="bench-status"><span class="pill pill-muted">待测</span></td>
+                <td class="bench-ttft">--</td>
+                <td class="bench-total">--</td>
+                <td class="bench-tokens">--</td>
+                <td class="bench-gentps">--</td>
+                <td class="bench-overalltps">--</td>
+                <td><button class="btn-mini run-bench-btn" data-model="Qwen3.8-Flash" type="button">测速</button></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- 5. 实时脱敏日志流 -->
+      <section class="card span-2">
+        <div class="card-head">
+          <h2>实时脱敏请求日志</h2>
+          <span class="field-hint">严格脱敏：仅记录时间、路径、模型名、状态码与耗时，绝不记录请求/响应正文、Key、Token或Cookie</span>
+        </div>
+        <div class="table-wrap log-scroll">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>时间</th>
+                <th>方法与路径</th>
+                <th>模型</th>
+                <th>状态码</th>
+                <th>耗时</th>
+                <th>类型</th>
+              </tr>
+            </thead>
+            <tbody id="logsBody"></tbody>
+          </table>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+  <script src="/app.js"></script>
+</body>
+</html>

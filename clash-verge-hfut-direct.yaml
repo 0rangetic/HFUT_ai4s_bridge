@@ -1,0 +1,7 @@
+# 合肥工业大学校园网、WebVPN 与 AI4S 内网直连规则（Clash Verge 全局合并模板片段）
+prepend-rules:
+  - DOMAIN-SUFFIX,hfut.edu.cn,DIRECT
+  - IP-CIDR,172.31.243.207/32,DIRECT,no-resolve
+  - IP-CIDR,172.31.0.0/16,DIRECT,no-resolve
+  - IP-CIDR,210.45.240.0/20,DIRECT,no-resolve
+  - IP-CIDR,222.195.0.0/16,DIRECT,no-resolve
