@@ -2,7 +2,7 @@
 
 > 运行在本机的轻量级API中转服务与Web管理控制台：将仅限校园网/WebVPN访问的合工大AI4S平台大模型接口，包装为OpenAI/Anthropic/Responses兼容端点，并通过Tailscale加密隧道提供给云端客户端与第三方AI客户端调用。
 
-支持**WebVPN长挂会话**与**校内直连**双模式，内置**SSE流式透传**、**`/v1/responses`断帧修复**、**Cookie免重启热更新**、**本地Web控制台**与**Termux移动端保活桥**。
+支持**WebVPN长挂会话**与**校内直连**双模式，内置**SSE流式透传**、**`/v1/responses`断帧修复**、**Cookie免重启热更新**、**多Key中转池与独立成员Token**、**额度保护与自动熔断插件**、**本地Web控制台**与**Termux移动端保活桥**。
 
 ---
 
@@ -61,6 +61,8 @@ flowchart LR
 - **WebVPN长挂与Cookie热更新**：支持`/http/<映射串>`形式的WebVPN地址；控制台支持粘贴浏览器`Copy as cURL`一键解析并热更新Cookie，免重启秒生效；内置定时保活心跳（默认每10分钟检测一次），过期即拦截并返回`502`。
 - **SSE流式透传与`/v1/responses`断帧修复**：SSE响应逐块透传、客户端断连即中止上游请求；针对WebVPN截断`/v1/responses`末尾`response.completed`帧的问题实时补齐，保障Codex CLI等客户端零重连稳定运行。
 - **零依赖开箱即用**：基于Node.js 18+原生API实现，无需`npm install`。
+- **多Key中转池与独立成员Token**：支持将多个AI4S API Key加入中转池，按轮询均摊（`round_robin`）或顺序消耗（`failover`）调度；遇到`429`/`402`/`401`/`403`/`5xx`自动冷却/标记失效并无缝切换下一个可用Key（池为空时自动回退`.env`单Key）；支持为不同成员分配独立`Bearer Token`并统计各自请求量。
+- **额度保护与自动熔断插件（Quota Guard）**：内置可插拔模块`plugins/quota-guard.mjs`，支持轮询/手动查询上游剩余额度接口（自动识别常见余额字段或自定义JSON路径）+本地每日/累计Token上限兜底；支持多人轮询池按Key独立熔断并自动跳过，全部可用Key触达阈值后直接返回`429`阻断上游请求（可选仅熔断API转发或自动退出进程），防止产生意外费用。
 - **双端支持**：除桌面端`bridge.mjs`外，还提供`mobile/hfut-mobile-bridge.mjs`适配Android Termux移动端保活场景。
 
 ---
@@ -112,6 +114,13 @@ UPSTREAM_BASE_URL=http://172.31.243.207
 3. 粘贴到控制台顶部**快速导入**框，点击**一键解析并填入**，会自动提取WebVPN映射前缀（`UPSTREAM_BASE_URL`）和会话`Cookie`。
 4. 确认`AI4S_API_KEY`与`BRIDGE_TOKEN`已设置后，点击**保存配置（立即热生效）**。
    - `Cookie`写入本地忽略文件`.webvpn_cookie`，后续浏览器重登更新Cookie后保存即可**免重启秒生效**。
+
+### 4.1多Key中转池与额度保护插件
+
+打开本地控制台`http://127.0.0.1:18434`，可免重启热配置以下两项能力：
+
+- **中转池管理（持久化至`.pool.json`）**：支持添加多个上游API Key（`round_robin`轮询或`failover`顺序消耗），并可为不同调用方生成独立`BRIDGE_TOKEN`，各自统计成功/失败次数。
+- **额度保护与自动熔断（持久化至`.quota.json`，支持`QUOTA_FILE`覆盖）**：开启后可填写上游剩余额度查询接口（完整URL或相对路径如`/api/user/balance`）、最低剩余额度阈值、轮询间隔以及每日/累计Token上限；支持单Key与多人轮询池独立熔断，控制台可随时一键查询余额、手动熔断、解除熔断或重置本地统计。
 
 ---
 
@@ -197,6 +206,8 @@ powershell -ExecutionPolicy Bypass -File .\scripts\uninstall-autostart.ps1
 ## 9.测速与自动化测试
 
 - **桌面端回归测试（13项）**：`npm test`（即`node test/verify.mjs`）
+- **多Key中转池测试（7项）**：`node test/verify-pool.mjs`
+- **额度保护与多人轮询熔断测试（8项）**：`node test/verify-quota.mjs`
 - **移动端回归测试**：`npm run test:mobile`（即`node mobile/verify-mobile.mjs`）
 - **全模型TPS测速**：`npm run bench`（即`node scripts/bench-tps.mjs`），或在控制台点击**一键测速全部4个模型**
 
@@ -214,7 +225,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\uninstall-autostart.ps1
 ## 10.安全说明与免责声明
 
 - **严禁**将`BRIDGE_HOST`或`ADMIN_HOST`设为`0.0.0.0`或`::`。本地控制台无登录鉴权，安全性依赖回环绑定。
-- `.env`与`.webvpn_cookie`已在`.gitignore`中忽略，切勿提交到版本库或在录屏/截图中泄露。
+- `.env`、`.webvpn_cookie`、`.pool.json`与`.quota.json`已在`.gitignore`中忽略，切勿提交到版本库或在录屏/截图中泄露。
 - 本项目仅用于**个人自有校内账号**的接口访问便利化，不提供、不共享、不转售任何API Key或算力配额。请严格遵守所在学校的信息化管理规定，作者不对因不当使用导致的账号或数据风险承担责任。
 
 ## 11.目录结构
@@ -222,10 +233,15 @@ powershell -ExecutionPolicy Bypass -File .\scripts\uninstall-autostart.ps1
 ```text
 .
 ├── bridge.mjs                     # 桌面端转发桥主程序
+├── plugins/
+│   └── quota-guard.mjs            # 零依赖额度保护与自动熔断插件
 ├── public/                        # 本地Web管理控制台静态资源
 ├── mobile/                        # Termux移动端保活桥、启停脚本与测试
 ├── scripts/                       # TPS测速与Windows开机自启脚本
-├── test/                          # 桌面端自动化回归测试
+├── test/
+│   ├── verify.mjs                 # 桌面端自动化回归测试（13项）
+│   ├── verify-pool.mjs            # 多Key中转池测试（7项）
+│   └── verify-quota.mjs           # 额度保护与多人轮询熔断测试（8项）
 ├── pal-custom-models.json         # PAL MCP自定义模型清单
 ├── clash-verge-hfut-direct.yaml   # Clash Verge直连规则参考
 ├── .env.example                   # 环境变量配置模板
