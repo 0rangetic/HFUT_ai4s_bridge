@@ -127,6 +127,28 @@
             </div>
           </div>
 
+          <div class="field-row-2">
+            <div class="field">
+              <label for="thinkingMode" class="field-label">深度思考开关（热生效）</label>
+              <select id="thinkingMode">
+                <option value="default">不干预（按客户端默认）</option>
+                <option value="off">关闭深度思考（极速）</option>
+                <option value="on">强制开启深度思考</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="contextMaxMessages" class="field-label">上下文保留最近消息数</label>
+              <input id="contextMaxMessages" type="number" min="2" max="200" value="10" />
+            </div>
+          </div>
+
+          <div class="field checkbox-field">
+            <label class="checkbox-label">
+              <input id="contextTrimEnabled" type="checkbox" />
+              <span>启用上下文自动裁剪（保留全部system提示词+最近N条对话）</span>
+            </label>
+          </div>
+
           <div class="row-actions">
             <button id="btnSaveConfig" class="btn btn-primary" type="submit">保存配置（立即热生效）</button>
           </div>

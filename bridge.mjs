@@ -3,6 +3,7 @@ import https from 'node:https';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { createQuotaGuard, estimateRequestTokens } from './plugins/quota-guard.mjs';
 
@@ -13,6 +14,18 @@ const ENV_FILE = path.resolve(process.env.ENV_FILE || path.join(__dirname, '.env
 const PUBLIC_DIR = path.join(__dirname, 'public');
 const MAX_BODY_BYTES = 25 * 1024 * 1024;
 const MAX_LOGS = 200;
+
+const upstreamHttpAgent = new http.Agent({
+  keepAlive: true,
+  maxSockets: 32,
+  keepAliveMsecs: 30000,
+});
+
+const upstreamHttpsAgent = new https.Agent({
+  keepAlive: true,
+  maxSockets: 32,
+  keepAliveMsecs: 30000,
+});
 
 const ALLOWED_BRIDGE_POST_PATHS = new Set([
   '/v1/chat/completions',
@@ -202,6 +215,11 @@ function loadInitialConfig() {
     keepaliveMinutes: Math.max(0, Number(pick('WEBVPN_KEEPALIVE_MINUTES', '10')) || 0),
     upstreamTimeoutMs: Math.max(1000, Number(pick('UPSTREAM_TIMEOUT_MS', '300000')) || 300000),
     allowXApiKey: String(pick('ALLOW_X_API_KEY', 'true')).toLowerCase() !== 'false',
+    thinkingMode: ['default', 'off', 'on'].includes(pick('THINKING_MODE', 'default').trim())
+      ? pick('THINKING_MODE', 'default').trim()
+      : 'default',
+    contextTrimEnabled: String(pick('CONTEXT_TRIM_ENABLED', 'false')).toLowerCase() === 'true',
+    contextMaxMessages: Math.min(200, Math.max(2, Number(pick('CONTEXT_MAX_MESSAGES', '10')) || 10)),
     tailscalePublicUrl: pick('TAILSCALE_PUBLIC_URL', 'https://your-node.tailxxxxx.ts.net:8443').trim().replace(/\/+$/, ''),
   };
 }
@@ -306,6 +324,18 @@ function saveConfigPatch(patch) {
   if (typeof patch.allowXApiKey === 'boolean') {
     config.allowXApiKey = patch.allowXApiKey;
   }
+  if (typeof patch.thinkingMode === 'string' && ['default', 'off', 'on'].includes(patch.thinkingMode)) {
+    config.thinkingMode = patch.thinkingMode;
+  }
+  if (typeof patch.contextTrimEnabled === 'boolean') {
+    config.contextTrimEnabled = patch.contextTrimEnabled;
+  }
+  if (patch.contextMaxMessages !== undefined) {
+    const maxMsgs = Number(patch.contextMaxMessages);
+    if (!Number.isNaN(maxMsgs)) {
+      config.contextMaxMessages = Math.min(200, Math.max(2, Math.round(maxMsgs)));
+    }
+  }
   if (typeof patch.tailscalePublicUrl === 'string' && patch.tailscalePublicUrl.trim()) {
     config.tailscalePublicUrl = patch.tailscalePublicUrl.trim().replace(/\/+$/, '');
   }
@@ -340,6 +370,9 @@ function saveConfigPatch(patch) {
     `WEBVPN_KEEPALIVE_MINUTES=${formatEnvValue(config.keepaliveMinutes)}`,
     `UPSTREAM_TIMEOUT_MS=${formatEnvValue(config.upstreamTimeoutMs)}`,
     `ALLOW_X_API_KEY=${formatEnvValue(config.allowXApiKey)}`,
+    `THINKING_MODE=${formatEnvValue(config.thinkingMode)}`,
+    `CONTEXT_TRIM_ENABLED=${formatEnvValue(config.contextTrimEnabled)}`,
+    `CONTEXT_MAX_MESSAGES=${formatEnvValue(config.contextMaxMessages)}`,
     `TAILSCALE_PUBLIC_URL=${formatEnvValue(config.tailscalePublicUrl)}`,
     '',
   ];
@@ -912,6 +945,12 @@ async function handleBridgeRequest(req, res) {
     parsedBody = null;
   }
 
+  const optimizedBody = applySpeedOptimizationsToBody(pathname, parsedBody);
+  if (optimizedBody) {
+    parsedBody = optimizedBody;
+    rawBody = Buffer.from(JSON.stringify(optimizedBody), 'utf8');
+  }
+
   const quotaCheck = quotaGuard.checkBeforeRequest();
   if (!quotaCheck.allowed) {
     const durationMs = Date.now() - started;
@@ -1143,6 +1182,7 @@ async function handleBridgeRequest(req, res) {
           method: 'POST',
           headers: outHeaders,
           timeout: config.upstreamTimeoutMs,
+          agent: targetUrl.protocol === 'https:' ? upstreamHttpsAgent : upstreamHttpAgent,
         },
         (upstreamRes) => {
           const upstreamStatus = upstreamRes.statusCode || 502;
@@ -1646,6 +1686,86 @@ function computeDefaultWengineUrl(target = 'http://172.31.243.207') {
   return `https://webvpn.hfut.edu.cn/${proto}/${prefixHex}${encrypted.toString('hex')}`;
 }
 
+function applySpeedOptimizationsToBody(pathname, parsedBody) {
+  if (!parsedBody || typeof parsedBody !== 'object' || Array.isArray(parsedBody)) {
+    return null;
+  }
+  const needTrim = config.contextTrimEnabled === true;
+  const thinkingMode = config.thinkingMode;
+  const needThinking = thinkingMode === 'off' || thinkingMode === 'on';
+  if (!needTrim && !needThinking) {
+    return null;
+  }
+
+  let mutated = false;
+  const body = { ...parsedBody };
+
+  if (needTrim) {
+    const maxMsgs = Math.min(200, Math.max(2, Number(config.contextMaxMessages) || 10));
+    if (pathname === '/v1/chat/completions' && Array.isArray(body.messages)) {
+      const systemMsgs = body.messages.filter((m) => m && (m.role === 'system' || m.role === 'developer'));
+      const nonSystemMsgs = body.messages.filter((m) => !m || (m.role !== 'system' && m.role !== 'developer'));
+      if (nonSystemMsgs.length > maxMsgs) {
+        body.messages = [...systemMsgs, ...nonSystemMsgs.slice(-maxMsgs)];
+        mutated = true;
+      }
+    } else if (pathname === '/v1/messages' && Array.isArray(body.messages)) {
+      if (body.messages.length > maxMsgs) {
+        let sliced = body.messages.slice(-maxMsgs);
+        if (sliced.length > 1 && sliced[0]?.role === 'assistant') {
+          sliced = sliced.slice(1);
+        }
+        body.messages = sliced;
+        mutated = true;
+      }
+    } else if (pathname === '/v1/responses' && Array.isArray(body.input)) {
+      const systemItems = body.input.filter((m) => m && (m.role === 'system' || m.role === 'developer'));
+      const nonSystemItems = body.input.filter((m) => !m || (m.role !== 'system' && m.role !== 'developer'));
+      if (nonSystemItems.length > maxMsgs) {
+        body.input = [...systemItems, ...nonSystemItems.slice(-maxMsgs)];
+        mutated = true;
+      }
+    }
+  }
+
+  if (needThinking) {
+    if (pathname === '/v1/chat/completions') {
+      if (thinkingMode === 'off') {
+        body.enable_thinking = false;
+        body.thinking = { type: 'disabled' };
+        body.reasoning_effort = 'low';
+      } else {
+        body.enable_thinking = true;
+        body.thinking = { type: 'enabled' };
+      }
+      mutated = true;
+    } else if (pathname === '/v1/responses') {
+      const prevReasoning = body.reasoning && typeof body.reasoning === 'object' ? body.reasoning : {};
+      if (thinkingMode === 'off') {
+        body.enable_thinking = false;
+        body.reasoning = { ...prevReasoning, effort: 'low' };
+      } else {
+        body.enable_thinking = true;
+        body.reasoning = { ...prevReasoning, effort: 'high' };
+      }
+      mutated = true;
+    } else if (pathname === '/v1/messages') {
+      if (thinkingMode === 'off') {
+        body.thinking = { type: 'disabled' };
+      } else {
+        const prevBudget = Number(body.thinking?.budget_tokens);
+        body.thinking = {
+          type: 'enabled',
+          budget_tokens: Number.isFinite(prevBudget) && prevBudget > 0 ? prevBudget : 2048,
+        };
+      }
+      mutated = true;
+    }
+  }
+
+  return mutated ? body : null;
+}
+
 // ---------------- 本地管理前端服务 ----------------
 
 function getPublicStatus() {
@@ -1673,6 +1793,9 @@ function getPublicStatus() {
       keepaliveMinutes: config.keepaliveMinutes,
       upstreamTimeoutMs: config.upstreamTimeoutMs,
       allowXApiKey: config.allowXApiKey,
+      thinkingMode: config.thinkingMode,
+      contextTrimEnabled: config.contextTrimEnabled,
+      contextMaxMessages: config.contextMaxMessages,
       tailscalePublicUrl: config.tailscalePublicUrl,
     },
     webvpn: { ...webvpnState },
@@ -2699,6 +2822,42 @@ process.on('unhandledRejection', (reason) => {
   console.error('[UnhandledRejection]', reason instanceof Error ? reason.message : String(reason));
 });
 
+function openBrowserUrl(url) {
+  if (process.env.NO_OPEN_BROWSER === '1' || process.env.CI) {
+    return;
+  }
+  try {
+    let child = null;
+    if (process.platform === 'win32') {
+      child = spawn('cmd', ['/c', 'start', '', url], {
+        detached: true,
+        stdio: 'ignore',
+        windowsHide: true,
+      });
+    } else if (process.platform === 'darwin') {
+      child = spawn('open', [url], {
+        detached: true,
+        stdio: 'ignore',
+      });
+    } else if (
+      process.platform === 'linux' &&
+      !process.env.TERMUX_VERSION &&
+      (process.env.DISPLAY || process.env.WAYLAND_DISPLAY)
+    ) {
+      child = spawn('xdg-open', [url], {
+        detached: true,
+        stdio: 'ignore',
+      });
+    }
+    if (child) {
+      child.on('error', () => {});
+      child.unref();
+    }
+  } catch {
+    // ignore browser launch error
+  }
+}
+
 let serversStarted = 0;
 function onServerReady() {
   serversStarted += 1;
@@ -2712,6 +2871,10 @@ function onServerReady() {
     } else {
       console.log('Admin Console auth enabled (via configured ADMIN_TOKEN)');
     }
+    const adminOpenUrl = adminTokenIsEphemeral
+      ? `${adminBaseUrl}/?token=${activeAdminToken}`
+      : adminBaseUrl;
+    openBrowserUrl(adminOpenUrl);
     resetKeepaliveTimer();
     quotaGuard.startPolling();
     if (getActiveWebvpnCookie() || isWebvpnUpstream()) {

@@ -694,3 +694,19 @@ textarea:focus, input:focus, select:focus {
   border-radius: 8px;
   padding: 8px 10px;
 }
+
+.input-required-missing {
+  border-color: #dc2626 !important;
+  background-color: #fef2f2 !important;
+  box-shadow: 0 0 0 2px rgba(220, 38, 38, 0.14);
+}
+
+.input-required-missing:focus {
+  border-color: #b91c1c !important;
+  box-shadow: 0 0 0 3px rgba(220, 38, 38, 0.22);
+}
+
+.hint-required-missing {
+  color: #dc2626 !important;
+  font-weight: 600;
+}

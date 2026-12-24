@@ -1,7 +1,10 @@
 const $ = (id) => document.getElementById(id);
 let dirtyUpstreamUrl = false;
 let dirtyKeepalive = false;
+let dirtyThinkingMode = false;
+let dirtyContextTrim = false;
 let dirtyQuotaForm = false;
+let latestStatusSnapshot = null;
 let eventSource = null;
 
 function showAuthOverlay(msg = '') {
@@ -63,7 +66,53 @@ function setPill(el, cls, text) {
   el.textContent = text;
 }
 
+function updateRequiredFieldHighlights() {
+  const cfg = latestStatusSnapshot?.config || {};
+  const pool = latestStatusSnapshot?.poolSummary || {};
+
+  const upstreamEl = $('upstreamBaseUrl');
+  const cookieEl = $('webvpnCookie');
+  const cookieHintEl = $('webvpnCookieHint');
+  const keyEl = $('ai4sApiKey');
+  const keyHintEl = $('ai4sKeyHint');
+  const tokenEl = $('bridgeToken');
+  const tokenHintEl = $('bridgeTokenHint');
+  if (!upstreamEl || !cookieEl || !keyEl || !tokenEl) return;
+
+  const upstreamVal = upstreamEl.value.trim();
+  const isWebvpn = /webvpn|\/http\//i.test(upstreamVal);
+
+  const missingUpstream = !upstreamVal;
+  upstreamEl.classList.toggle('input-required-missing', missingUpstream);
+
+  const missingCookie = isWebvpn && !cfg.webvpnCookieSet && !cookieEl.value.trim();
+  cookieEl.classList.toggle('input-required-missing', missingCookie);
+  if (cookieHintEl) {
+    cookieHintEl.classList.toggle('hint-required-missing', missingCookie);
+    cookieHintEl.textContent = missingCookie
+      ? 'WebVPN模式必填：尚未配置Cookie，请使用顶部快速导入或手动粘贴'
+      : cfg.webvpnCookieSet
+        ? `当前已配置：${cfg.webvpnCookieMasked}`
+        : '当前未设置';
+  }
+
+  const hasPoolKeys = Number(pool.totalKeys || 0) > 0;
+  const missingKey = !cfg.ai4sApiKeySet && !hasPoolKeys && !keyEl.value.trim();
+  keyEl.classList.toggle('input-required-missing', missingKey);
+  if (keyHintEl) {
+    keyHintEl.classList.toggle('hint-required-missing', missingKey);
+  }
+
+  const hasPoolClients = Number(pool.enabledClients || 0) > 0;
+  const missingToken = !cfg.bridgeTokenSet && !hasPoolClients && !tokenEl.value.trim();
+  tokenEl.classList.toggle('input-required-missing', missingToken);
+  if (tokenHintEl) {
+    tokenHintEl.classList.toggle('hint-required-missing', missingToken);
+  }
+}
+
 function renderStatus(data) {
+  latestStatusSnapshot = data;
   const { bridge, config, webvpn, metrics, clash, poolSummary, quota } = data;
   const tsUrl = bridge.tailscaleUrl || 'https://your-node.tailxxxxx.ts.net:8443';
   $('kpiTailscaleUrl').textContent = tsUrl;
@@ -140,6 +189,15 @@ function renderStatus(data) {
     $('keepaliveMinutes').value = config.keepaliveMinutes ?? 10;
   }
   $('allowXApiKey').checked = Boolean(config.allowXApiKey);
+  if (!dirtyThinkingMode && document.activeElement !== $('thinkingMode')) {
+    $('thinkingMode').value = config.thinkingMode || 'default';
+  }
+  if (!dirtyContextTrim && document.activeElement !== $('contextTrimEnabled')) {
+    $('contextTrimEnabled').checked = Boolean(config.contextTrimEnabled);
+  }
+  if (!dirtyContextTrim && document.activeElement !== $('contextMaxMessages')) {
+    $('contextMaxMessages').value = config.contextMaxMessages ?? 10;
+  }
 
   $('webvpnCookieHint').textContent = config.webvpnCookieSet
     ? `当前已配置：${config.webvpnCookieMasked}`
@@ -155,6 +213,7 @@ function renderStatus(data) {
   $('bridgeTokenHint').textContent = config.bridgeTokenSet
     ? `当前已配置：${config.bridgeTokenMasked}`
     : '当前未设置（必填）';
+  updateRequiredFieldHighlights();
 
   // Clash Verge 状态
   if (clash) {
@@ -686,6 +745,7 @@ function bindEvents() {
         dirtyUpstreamUrl = true;
       }
       if (res.webvpnCookie) $('webvpnCookie').value = res.webvpnCookie;
+      updateRequiredFieldHighlights();
       showToast(
         res.hasUrl || res.hasCookie
           ? '解析成功，请点击“保存配置”使其生效'
@@ -704,6 +764,7 @@ function bindEvents() {
       });
       $('upstreamBaseUrl').value = res.url;
       dirtyUpstreamUrl = true;
+      updateRequiredFieldHighlights();
       showToast('已填入默认Wengine映射地址（若学校密钥不同请用cURL导入）');
     } catch (err) {
       showToast(`估算失败：${err.message}`);
@@ -713,14 +774,28 @@ function bindEvents() {
   $('btnModeDirect').addEventListener('click', () => {
     $('upstreamBaseUrl').value = 'http://172.31.243.207';
     dirtyUpstreamUrl = true;
+    updateRequiredFieldHighlights();
     showToast('已切换为校内直连地址，点击保存即可生效');
   });
 
   $('upstreamBaseUrl').addEventListener('input', () => {
     dirtyUpstreamUrl = true;
+    updateRequiredFieldHighlights();
   });
+  $('webvpnCookie').addEventListener('input', updateRequiredFieldHighlights);
+  $('ai4sApiKey').addEventListener('input', updateRequiredFieldHighlights);
+  $('bridgeToken').addEventListener('input', updateRequiredFieldHighlights);
   $('keepaliveMinutes').addEventListener('input', () => {
     dirtyKeepalive = true;
+  });
+  $('thinkingMode').addEventListener('change', () => {
+    dirtyThinkingMode = true;
+  });
+  $('contextTrimEnabled').addEventListener('change', () => {
+    dirtyContextTrim = true;
+  });
+  $('contextMaxMessages').addEventListener('input', () => {
+    dirtyContextTrim = true;
   });
 
   $('btnClearCookie').addEventListener('click', async () => {
@@ -759,6 +834,9 @@ function bindEvents() {
         upstreamBaseUrl: $('upstreamBaseUrl').value.trim(),
         keepaliveMinutes: Number($('keepaliveMinutes').value),
         allowXApiKey: $('allowXApiKey').checked,
+        thinkingMode: $('thinkingMode').value,
+        contextTrimEnabled: $('contextTrimEnabled').checked,
+        contextMaxMessages: Number($('contextMaxMessages').value),
       };
       const cookieVal = $('webvpnCookie').value.trim();
       const keyVal = $('ai4sApiKey').value.trim();
@@ -776,6 +854,8 @@ function bindEvents() {
       $('bridgeToken').value = '';
       dirtyUpstreamUrl = false;
       dirtyKeepalive = false;
+      dirtyThinkingMode = false;
+      dirtyContextTrim = false;
       renderStatus(res.status);
       showToast('配置已保存并立即热生效');
     } catch (err) {
