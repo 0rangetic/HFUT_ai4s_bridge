@@ -6,37 +6,84 @@ import { fileURLToPath } from 'node:url';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, '..');
 
-function readEnvPort() {
+function readEnvValue(key) {
   const envPath = path.join(rootDir, '.env');
-  if (!fs.existsSync(envPath)) return 18434;
+  if (!fs.existsSync(envPath)) return '';
   const text = fs.readFileSync(envPath, 'utf8');
-  const m = text.match(/^ADMIN_PORT=(\d+)/m);
-  return m ? Number(m[1]) : 18434;
+  const m = text.match(new RegExp(`^${key}=(.*)$`, 'm'));
+  if (!m) return '';
+  let val = m[1].trim();
+  if (
+    (val.startsWith('"') && val.endsWith('"') && val.length >= 2) ||
+    (val.startsWith("'") && val.endsWith("'") && val.length >= 2)
+  ) {
+    val = val.slice(1, -1);
+  }
+  return val;
+}
+
+function readEnvPort() {
+  const v = readEnvValue('ADMIN_PORT');
+  return v && /^\d+$/.test(v) ? Number(v) : 18434;
+}
+
+function readAdminToken() {
+  if (process.env.ADMIN_TOKEN && process.env.ADMIN_TOKEN.trim()) {
+    return process.env.ADMIN_TOKEN.trim();
+  }
+  const fromEnv = readEnvValue('ADMIN_TOKEN');
+  if (fromEnv) return fromEnv;
+  const tokenFileSetting = process.env.ADMIN_TOKEN_FILE || readEnvValue('ADMIN_TOKEN_FILE') || '.admin_token';
+  const tokenFilePath = path.isAbsolute(tokenFileSetting)
+    ? tokenFileSetting
+    : path.resolve(rootDir, tokenFileSetting);
+  try {
+    if (fs.existsSync(tokenFilePath)) {
+      return fs.readFileSync(tokenFilePath, 'utf8').trim();
+    }
+  } catch {
+    // ignore read error
+  }
+  return '';
 }
 
 const adminPort = Number(process.env.ADMIN_PORT || readEnvPort()) || 18434;
+const adminToken = readAdminToken();
 const models = ['DeepSeek-V4.1-Flash', 'GLM-5.3', 'GLM-5.3-Flash', 'Qwen3.8-Flash'];
 
 function postBenchmark(model) {
   return new Promise((resolve, reject) => {
     const body = JSON.stringify({ model });
+    const headers = {
+      Host: `127.0.0.1:${adminPort}`,
+      'Content-Type': 'application/json',
+      'Content-Length': String(Buffer.byteLength(body)),
+    };
+    if (adminToken) {
+      headers['X-Admin-Token'] = adminToken;
+    }
     const req = http.request(
       `http://127.0.0.1:${adminPort}/api/test/benchmark`,
       {
         method: 'POST',
         timeout: 120000,
-        headers: {
-          Host: `127.0.0.1:${adminPort}`,
-          'Content-Type': 'application/json',
-          'Content-Length': String(Buffer.byteLength(body)),
-        },
+        headers,
       },
       (res) => {
         const chunks = [];
         res.on('data', (c) => chunks.push(c));
         res.on('end', () => {
           try {
-            resolve(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+            const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+            if (res.statusCode === 401) {
+              return resolve({
+                model,
+                ok: false,
+                status: 401,
+                error: parsed.error || '管理接口鉴权失败，请设置 ADMIN_TOKEN 或确保 .admin_token 可读',
+              });
+            }
+            resolve(parsed);
           } catch (e) {
             reject(e);
           }
@@ -63,6 +110,9 @@ async function main() {
         );
       } else {
         console.log(`FAIL (${r.status}) | ${r.error}`);
+        if (r.status === 401) {
+          console.error('\n[提示] 请先启动桥接服务，或通过 ADMIN_TOKEN 环境变量 / .env / .admin_token 提供管理 Token。');
+        }
       }
     } catch (err) {
       console.log(`ERROR | ${err.message}`);

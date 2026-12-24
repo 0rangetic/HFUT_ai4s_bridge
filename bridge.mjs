@@ -4,7 +4,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createQuotaGuard } from './plugins/quota-guard.mjs';
+import { createQuotaGuard, estimateRequestTokens } from './plugins/quota-guard.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -125,12 +125,29 @@ function formatEnvValue(val) {
   return s;
 }
 
-function writeFileAtomic(filePath, content) {
+function writeFileAtomic(filePath, content, options = {}) {
   const dir = path.dirname(filePath);
   if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
   const tmp = `${filePath}.${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString('hex')}.tmp`;
-  fs.writeFileSync(tmp, content, 'utf8');
-  fs.renameSync(tmp, filePath);
+  const mode = options?.mode;
+  try {
+    fs.writeFileSync(tmp, content, mode ? { encoding: 'utf8', mode } : 'utf8');
+    if (mode && process.platform !== 'win32') {
+      fs.chmodSync(tmp, mode);
+    }
+    fs.renameSync(tmp, filePath);
+  } catch (err) {
+    try {
+      if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
+    } catch {
+      // ignore cleanup error
+    }
+    throw err;
+  }
+}
+
+function formatHostForUrl(host) {
+  return host.includes(':') && !host.startsWith('[') ? `[${host}]` : host;
 }
 
 // ---------------- 配置管理 ----------------
@@ -161,11 +178,19 @@ function loadInitialConfig() {
     ? quotaFileSetting
     : path.resolve(path.dirname(ENV_FILE), quotaFileSetting);
 
+  const adminTokenFileSetting = process.env.ADMIN_TOKEN_FILE || pick('ADMIN_TOKEN_FILE', '.admin_token');
+  const resolvedAdminTokenFile = path.isAbsolute(adminTokenFileSetting)
+    ? adminTokenFileSetting
+    : path.resolve(path.dirname(ENV_FILE), adminTokenFileSetting);
+
   return {
     bridgeHost: pick('BRIDGE_HOST', '127.0.0.1').trim(),
     bridgePort: Number(pick('BRIDGE_PORT', '18433')) || 18433,
     adminHost: pick('ADMIN_HOST', '127.0.0.1').trim(),
     adminPort: Number(pick('ADMIN_PORT', '18434')) || 18434,
+    adminToken: pick('ADMIN_TOKEN', '').trim(),
+    adminTokenFileSetting,
+    adminTokenFilePath: resolvedAdminTokenFile,
     upstreamBaseUrl: pick('UPSTREAM_BASE_URL', 'http://172.31.243.207').trim().replace(/\/+$/, ''),
     ai4sApiKey: pick('AI4S_API_KEY', '').trim(),
     bridgeToken: pick('BRIDGE_TOKEN', '').trim(),
@@ -190,6 +215,22 @@ if (!isValidBridgeHost(config.bridgeHost)) {
 if (!isValidAdminHost(config.adminHost)) {
   console.error(`[FATAL] 拒绝启动：ADMIN_HOST=${config.adminHost} 仅允许 127.0.0.1 或 ::1。`);
   process.exit(1);
+}
+
+const adminTokenIsEphemeral = !config.adminToken;
+const activeAdminToken = config.adminToken || `adm_${crypto.randomBytes(24).toString('hex')}`;
+const adminSessionCookieValue = crypto
+  .createHmac('sha256', activeAdminToken)
+  .update('hfut-ai4s-admin-session-v1')
+  .digest('hex');
+const ADMIN_COOKIE_NAME = 'hfut_admin_session';
+
+if (adminTokenIsEphemeral) {
+  try {
+    writeFileAtomic(config.adminTokenFilePath, `${activeAdminToken}\n`, { mode: 0o600 });
+  } catch (err) {
+    console.warn(`[WARN] 写入临时管理Token文件失败: ${err.message}`);
+  }
 }
 
 let cachedFileCookie = '';
@@ -290,6 +331,7 @@ function saveConfigPatch(patch) {
     `BRIDGE_PORT=${formatEnvValue(config.bridgePort)}`,
     `ADMIN_HOST=${formatEnvValue(config.adminHost)}`,
     `ADMIN_PORT=${formatEnvValue(config.adminPort)}`,
+    `ADMIN_TOKEN=${formatEnvValue(config.adminToken)}`,
     `UPSTREAM_BASE_URL=${formatEnvValue(config.upstreamBaseUrl)}`,
     `AI4S_API_KEY=${formatEnvValue(config.ai4sApiKey)}`,
     `BRIDGE_TOKEN=${formatEnvValue(config.bridgeToken)}`,
@@ -859,13 +901,15 @@ async function handleBridgeRequest(req, res) {
   }
 
   let model = '-';
+  let parsedBody = null;
   try {
     if (rawBody.length > 0) {
-      const parsed = JSON.parse(rawBody.toString('utf8'));
-      model = sanitizeModelName(parsed?.model);
+      parsedBody = JSON.parse(rawBody.toString('utf8'));
+      model = sanitizeModelName(parsedBody?.model);
     }
   } catch {
     model = '-';
+    parsedBody = null;
   }
 
   const quotaCheck = quotaGuard.checkBeforeRequest();
@@ -929,6 +973,26 @@ async function handleBridgeRequest(req, res) {
     });
   }
 
+  const reqEstimate = estimateRequestTokens(
+    parsedBody,
+    rawBody.length,
+    quotaGuard.getPublicState().config.defaultReserveTokens
+  );
+  const reservation = quotaGuard.reserveBeforeRequest(reqEstimate);
+  if (!reservation.allowed) {
+    const durationMs = Date.now() - started;
+    metrics.totalRequests += 1;
+    metrics.errorRequests += 1;
+    emitLog({ method, path: pathname, model, status: 429, durationMs, clientName: authClient.name });
+    broadcastStatus();
+    return sendJson(res, 429, {
+      error: {
+        type: 'quota_exceeded',
+        message: reservation.reason || '已达到额度上限，转发桥已自动熔断',
+      },
+    });
+  }
+
   const baseHeaders = {};
   for (const [k, v] of Object.entries(req.headers)) {
     const lower = k.toLowerCase();
@@ -959,6 +1023,43 @@ async function handleBridgeRequest(req, res) {
   let finished = false;
   let clientClosed = false;
   let activeUpstreamReq = null;
+  let quotaSettled = false;
+  let activeRequestDispatched = false;
+  let lastDispatchedCandidate = null;
+  let activeCapturedUsage = null;
+  let activePartialTextChars = 0;
+  let activePartialRespBytes = 0;
+
+  const releaseQuota = () => {
+    if (quotaSettled) return;
+    quotaSettled = true;
+    quotaGuard.releaseReservation(reservation.reservationId);
+  };
+
+  const settleQuota = (usageObj, candidate) => {
+    if (quotaSettled) return;
+    quotaSettled = true;
+    quotaGuard.settleReservation(reservation.reservationId, {
+      ...(usageObj || {}),
+      keyId: candidate?.id || '',
+      keyName: candidate?.name || '',
+    });
+  };
+
+  const estimatePartialUsage = (capturedUsage, partialTextChars, partialRespBytes) => {
+    if (capturedUsage) return capturedUsage;
+    const outTok =
+      partialTextChars > 0
+        ? Math.max(1, Math.round(partialTextChars * 0.65))
+        : partialRespBytes > 0
+          ? Math.max(1, Math.round(partialRespBytes / 4))
+          : 0;
+    return {
+      inputTokens: reqEstimate.promptTokens,
+      outputTokens: outTok,
+      totalTokens: reqEstimate.promptTokens + outTok,
+    };
+  };
 
   const finalizeMetric = (status, keyName = '') => {
     if (finished) return;
@@ -1003,6 +1104,14 @@ async function handleBridgeRequest(req, res) {
     if (!res.writableEnded) {
       clientClosed = true;
       if (activeUpstreamReq) activeUpstreamReq.destroy();
+      if (activeRequestDispatched || res.headersSent) {
+        settleQuota(
+          estimatePartialUsage(activeCapturedUsage, activePartialTextChars, activePartialRespBytes),
+          lastDispatchedCandidate
+        );
+      } else {
+        releaseQuota();
+      }
       finalizeMetric(499);
     }
   });
@@ -1010,6 +1119,11 @@ async function handleBridgeRequest(req, res) {
   const attemptCandidate = (candidate, hasNext) => {
     return new Promise((resolveAttempt) => {
       if (clientClosed) return resolveAttempt({ done: true });
+
+      activeRequestDispatched = false;
+      activeCapturedUsage = null;
+      activePartialTextChars = 0;
+      activePartialRespBytes = 0;
 
       const outHeaders = {
         ...baseHeaders,
@@ -1045,6 +1159,7 @@ async function handleBridgeRequest(req, res) {
             webvpnState.lastMessage = isRedirect
               ? `上游返回重定向 (${upstreamStatus})，WebVPN 会话可能已过期`
               : `上游返回 HTML 页面 (${upstreamStatus})，WebVPN 会话可能已过期`;
+            releaseQuota();
             finalizeMetric(502, candidate.name);
             sendJson(res, 502, {
               error: {
@@ -1102,20 +1217,27 @@ async function handleBridgeRequest(req, res) {
               res,
               model,
               (usageInfo) => {
-                if (upstreamStatus >= 200 && upstreamStatus < 400 && usageInfo) {
-                  quotaGuard.recordUsage({
-                    ...usageInfo,
-                    keyId: candidate.id,
-                    keyName: candidate.name,
-                  });
+                if (upstreamStatus >= 200 && upstreamStatus < 400) {
+                  settleQuota(usageInfo, candidate);
+                } else {
+                  releaseQuota();
                 }
                 finalizeMetric(upstreamStatus, candidate.name);
                 finishAttempt({ done: true });
               },
               () => {
+                settleQuota(
+                  estimatePartialUsage(activeCapturedUsage, activePartialTextChars, activePartialRespBytes),
+                  candidate
+                );
                 finalizeMetric(502, candidate.name);
                 if (!res.writableEnded) res.end();
                 finishAttempt({ done: true });
+              },
+              ({ capturedUsage, partialTextChars, totalRespBytes }) => {
+                if (capturedUsage) activeCapturedUsage = capturedUsage;
+                activePartialTextChars = partialTextChars;
+                activePartialRespBytes = totalRespBytes;
               }
             );
             return;
@@ -1130,18 +1252,29 @@ async function handleBridgeRequest(req, res) {
 
           upstreamRes.on('data', (chunk) => {
             respBytes += chunk.length;
+            activePartialRespBytes = respBytes;
             if (isSseResp) {
               sseLineBuf += chunk.toString('utf8');
               const lines = sseLineBuf.split(/\r?\n/);
               sseLineBuf = lines.pop() ?? '';
               for (const line of lines) {
-                if (line.startsWith('data:') && line.includes('"usage"')) {
-                  try {
-                    const parsed = JSON.parse(line.slice(5).trim());
-                    const u = extractUsageObject(parsed);
-                    if (u) capturedUsage = u;
-                  } catch {
-                    // ignore partial/invalid sse json
+                if (line.startsWith('data:')) {
+                  const dataStr = line.slice(5).trim();
+                  if (dataStr && dataStr !== '[DONE]') {
+                    try {
+                      const parsed = JSON.parse(dataStr);
+                      const u = extractUsageObject(parsed);
+                      if (u) {
+                        capturedUsage = u;
+                        activeCapturedUsage = u;
+                      }
+                      const deltaText = extractDeltaText(parsed);
+                      if (deltaText) {
+                        activePartialTextChars += deltaText.length;
+                      }
+                    } catch {
+                      // ignore partial/invalid sse json
+                    }
                   }
                 }
               }
@@ -1159,7 +1292,10 @@ async function handleBridgeRequest(req, res) {
                 try {
                   const parsed = JSON.parse(sseLineBuf.slice(5).trim());
                   const u = extractUsageObject(parsed);
-                  if (u) capturedUsage = u;
+                  if (u) {
+                    capturedUsage = u;
+                    activeCapturedUsage = u;
+                  }
                 } catch {
                   // ignore
                 }
@@ -1167,30 +1303,30 @@ async function handleBridgeRequest(req, res) {
                 try {
                   const parsed = JSON.parse(Buffer.concat(jsonChunks).toString('utf8'));
                   const u = extractUsageObject(parsed);
-                  if (u) capturedUsage = u;
+                  if (u) {
+                    capturedUsage = u;
+                    activeCapturedUsage = u;
+                  }
                 } catch {
                   // ignore
                 }
               }
-              if (capturedUsage) {
-                quotaGuard.recordUsage({
-                  ...capturedUsage,
-                  keyId: candidate.id,
-                  keyName: candidate.name,
-                });
-              } else if (respBytes > 0) {
-                quotaGuard.recordUsage({
-                  totalTokens: Math.max(1, Math.round(respBytes / 4)),
-                  keyId: candidate.id,
-                  keyName: candidate.name,
-                });
-              }
+              const finalUsage =
+                capturedUsage ||
+                (respBytes > 0 ? { totalTokens: Math.max(1, Math.round(respBytes / 4)) } : null);
+              settleQuota(finalUsage, candidate);
+            } else {
+              releaseQuota();
             }
             finalizeMetric(upstreamStatus, candidate.name);
             finishAttempt({ done: true });
           });
 
           upstreamRes.on('error', () => {
+            settleQuota(
+              estimatePartialUsage(activeCapturedUsage, activePartialTextChars, activePartialRespBytes),
+              candidate
+            );
             finalizeMetric(502, candidate.name);
             if (!res.writableEnded) res.end();
             finishAttempt({ done: true });
@@ -1199,6 +1335,11 @@ async function handleBridgeRequest(req, res) {
       );
 
       activeUpstreamReq = upstreamReq;
+
+      upstreamReq.on('finish', () => {
+        activeRequestDispatched = true;
+        lastDispatchedCandidate = candidate;
+      });
 
       upstreamReq.on('timeout', () => {
         upstreamReq.destroy(Object.assign(new Error('Upstream request timeout'), { code: 'ETIMEDOUT' }));
@@ -1217,6 +1358,14 @@ async function handleBridgeRequest(req, res) {
           if (hasNext) {
             return finishAttempt({ done: false });
           }
+          if (activeRequestDispatched) {
+            settleQuota(
+              estimatePartialUsage(activeCapturedUsage, activePartialTextChars, activePartialRespBytes),
+              candidate
+            );
+          } else {
+            releaseQuota();
+          }
           finalizeMetric(502, candidate.name);
           sendJson(res, 502, {
             error: {
@@ -1228,6 +1377,10 @@ async function handleBridgeRequest(req, res) {
           });
           return finishAttempt({ done: true });
         }
+        settleQuota(
+          estimatePartialUsage(activeCapturedUsage, activePartialTextChars, activePartialRespBytes),
+          candidate
+        );
         finalizeMetric(502, candidate.name);
         if (!res.writableEnded) res.end();
         return finishAttempt({ done: true });
@@ -1237,13 +1390,33 @@ async function handleBridgeRequest(req, res) {
     });
   };
 
-  for (let i = 0; i < candidates.length; i += 1) {
-    const outcome = await attemptCandidate(candidates[i], i < candidates.length - 1);
-    if (outcome.done || clientClosed) break;
+  let skippedByQuota = false;
+  try {
+    for (let i = 0; i < candidates.length; i += 1) {
+      if (clientClosed) break;
+      if (i > 0 && !quotaGuard.isKeyAllowed(candidates[i].id)) {
+        skippedByQuota = true;
+        continue;
+      }
+      const outcome = await attemptCandidate(candidates[i], i < candidates.length - 1);
+      if (outcome.done || clientClosed) break;
+    }
+    if (!clientClosed && !finished && !res.headersSent && skippedByQuota) {
+      releaseQuota();
+      finalizeMetric(429);
+      return sendJson(res, 429, {
+        error: {
+          type: 'quota_exceeded',
+          message: '所有可用API Key均已达到额度上限并熔断，请检查控制台',
+        },
+      });
+    }
+  } finally {
+    releaseQuota();
   }
 }
 
-function pipeResponsesWithTailRepair(upstreamRes, res, fallbackModel, onDone, onErr) {
+function pipeResponsesWithTailRepair(upstreamRes, res, fallbackModel, onDone, onErr, onProgress) {
   let frameBuf = '';
   let responseId = '';
   let responseModel = fallbackModel || '';
@@ -1252,6 +1425,7 @@ function pipeResponsesWithTailRepair(upstreamRes, res, fallbackModel, onDone, on
   let brokenCompletedTail = '';
   let capturedUsage = null;
   let totalRespBytes = 0;
+  let partialTextChars = 0;
 
   const parseDataJson = (frame) => {
     const dataLines = frame
@@ -1299,6 +1473,11 @@ function pipeResponsesWithTailRepair(upstreamRes, res, fallbackModel, onDone, on
       if (parsed.type === 'response.output_item.done' && parsed.item) {
         completedItems.push(parsed.item);
       }
+      if (typeof parsed.delta === 'string' && parsed.delta) {
+        partialTextChars += parsed.delta.length;
+      } else if (typeof parsed.delta?.text === 'string' && parsed.delta.text) {
+        partialTextChars += parsed.delta.text.length;
+      }
       const u = extractUsageObject(parsed);
       if (u) capturedUsage = u;
     }
@@ -1314,6 +1493,7 @@ function pipeResponsesWithTailRepair(upstreamRes, res, fallbackModel, onDone, on
     for (const frame of parts) {
       processFrame(frame);
     }
+    onProgress?.({ capturedUsage, partialTextChars, totalRespBytes });
   });
 
   upstreamRes.on('end', () => {
@@ -1355,6 +1535,7 @@ function pipeResponsesWithTailRepair(upstreamRes, res, fallbackModel, onDone, on
       }
     }
 
+    onProgress?.({ capturedUsage, partialTextChars, totalRespBytes });
     if (!res.writableEnded) res.end();
     onDone(
       capturedUsage ||
@@ -1363,6 +1544,7 @@ function pipeResponsesWithTailRepair(upstreamRes, res, fallbackModel, onDone, on
   });
 
   upstreamRes.on('error', () => {
+    onProgress?.({ capturedUsage, partialTextChars, totalRespBytes });
     onErr();
   });
 }
@@ -1506,14 +1688,64 @@ function getPublicStatus() {
   };
 }
 
-function isAllowedLocalHostHeader(hostHeader) {
+function isAllowedLocalHostHeader(hostHeader, expectedPort = config.adminPort) {
   if (typeof hostHeader !== 'string') return false;
-  return /^(127\.0\.0\.1|localhost)(:\d+)?$/i.test(hostHeader.trim());
+  const match = hostHeader.trim().match(/^(127\.0\.0\.1|localhost|\[::1\])(?::(\d+))?$/i);
+  if (!match) return false;
+  const port = match[2] ? Number(match[2]) : 80;
+  return port === Number(expectedPort);
 }
 
-function isAllowedLocalOrigin(originHeader) {
+function isAllowedLocalOrigin(originHeader, expectedPort = config.adminPort) {
   if (!originHeader) return true;
-  return /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/i.test(originHeader.trim());
+  const match = String(originHeader)
+    .trim()
+    .match(/^(https?):\/\/(127\.0\.0\.1|localhost|\[::1\])(?::(\d+))?$/i);
+  if (!match) return false;
+  const port = match[3] ? Number(match[3]) : (match[1].toLowerCase() === 'https' ? 443 : 80);
+  return port === Number(expectedPort);
+}
+
+function isAllowedSecFetchSite(secFetchSite) {
+  if (!secFetchSite) return true;
+  const normalized = String(secFetchSite).trim().toLowerCase();
+  return normalized === 'same-origin' || normalized === 'none';
+}
+
+function isJsonContentType(contentTypeHeader) {
+  return typeof contentTypeHeader === 'string' && /^application\/json(?:\s*;|$)/i.test(contentTypeHeader.trim());
+}
+
+function parseCookies(cookieHeader) {
+  const out = {};
+  if (typeof cookieHeader !== 'string' || !cookieHeader) return out;
+  for (const part of cookieHeader.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx <= 0) continue;
+    const k = part.slice(0, idx).trim();
+    const v = part.slice(idx + 1).trim();
+    if (k) out[k] = v;
+  }
+  return out;
+}
+
+function isAdminAuthorized(req) {
+  const xAdminToken = req.headers['x-admin-token'];
+  if (typeof xAdminToken === 'string' && safeTokenEqual(xAdminToken.trim(), activeAdminToken)) {
+    return true;
+  }
+  const auth = req.headers.authorization;
+  if (typeof auth === 'string') {
+    const match = auth.match(/^Bearer\s+(.+)$/i);
+    if (match && safeTokenEqual(match[1].trim(), activeAdminToken)) {
+      return true;
+    }
+  }
+  const cookies = parseCookies(req.headers.cookie);
+  if (cookies[ADMIN_COOKIE_NAME] && safeTokenEqual(cookies[ADMIN_COOKIE_NAME], adminSessionCookieValue)) {
+    return true;
+  }
+  return false;
 }
 
 function requestLocalJson({ url, method = 'POST', headers = {}, body = null, timeout = 60000 }) {
@@ -1565,7 +1797,7 @@ async function runAcceptanceTest(type, model = 'Qwen3.8-Flash', message = '你�
     stream: false,
     max_tokens: 64,
   });
-  const bridgeUrl = `http://${config.bridgeHost}:${config.bridgePort}`;
+  const bridgeUrl = `http://${formatHostForUrl(config.bridgeHost)}:${config.bridgePort}`;
 
   try {
     if (type === 'direct') {
@@ -1690,7 +1922,7 @@ async function handleAdminStreamTest(req, res) {
   let lastChunkAt = started;
   let chunkIndex = 0;
 
-  const targetUrl = new URL(`http://${config.bridgeHost}:${config.bridgePort}/v1/chat/completions`);
+  const targetUrl = new URL(`http://${formatHostForUrl(config.bridgeHost)}:${config.bridgePort}/v1/chat/completions`);
   const upstreamReq = http.request(
     targetUrl,
     {
@@ -1809,7 +2041,7 @@ async function runBenchmarkTest({
   let preview = '';
 
   return new Promise((resolve) => {
-    const targetUrl = new URL(`http://${config.bridgeHost}:${config.bridgePort}/v1/chat/completions`);
+    const targetUrl = new URL(`http://${formatHostForUrl(config.bridgeHost)}:${config.bridgePort}/v1/chat/completions`);
     const req = http.request(
       targetUrl,
       {
@@ -1981,8 +2213,9 @@ const MIME_TYPES = {
 
 function serveStaticFile(res, reqPath) {
   const safePath = reqPath === '/' ? '/index.html' : reqPath;
-  const resolved = path.resolve(PUBLIC_DIR, `.${safePath}`);
-  if (!resolved.startsWith(PUBLIC_DIR)) {
+  const publicRoot = path.resolve(PUBLIC_DIR);
+  const resolved = path.resolve(publicRoot, `.${safePath}`);
+  if (resolved !== publicRoot && !resolved.startsWith(publicRoot + path.sep)) {
     return sendJson(res, 403, { error: 'Forbidden' });
   }
   if (!fs.existsSync(resolved) || fs.statSync(resolved).isDirectory()) {
@@ -2001,13 +2234,74 @@ async function handleAdminRequest(req, res) {
     return sendJson(res, 403, { error: 'Forbidden Host' });
   }
 
-  const method = (req.method || 'GET').toUpperCase();
-  if (method !== 'GET' && method !== 'HEAD' && !isAllowedLocalOrigin(req.headers.origin)) {
-    return sendJson(res, 403, { error: 'Forbidden Origin' });
-  }
-
   const reqUrl = new URL(req.url || '/', 'http://127.0.0.1');
   const pathname = reqUrl.pathname;
+  const method = (req.method || 'GET').toUpperCase();
+
+  if (method !== 'GET' && method !== 'HEAD') {
+    if (!isAllowedLocalOrigin(req.headers.origin)) {
+      return sendJson(res, 403, { error: 'Forbidden Origin' });
+    }
+    if (!isAllowedSecFetchSite(req.headers['sec-fetch-site'])) {
+      return sendJson(res, 403, { error: 'Forbidden Cross-Origin Request' });
+    }
+    if (pathname.startsWith('/api/') && !isJsonContentType(req.headers['content-type'])) {
+      return sendJson(res, 415, { error: 'Content-Type must be application/json' });
+    }
+  }
+
+  if (method === 'GET' && pathname === '/' && reqUrl.searchParams.has('token')) {
+    const candidate = reqUrl.searchParams.get('token') || '';
+    if (safeTokenEqual(candidate.trim(), activeAdminToken)) {
+      res.writeHead(302, {
+        Location: '/',
+        'Set-Cookie': `${ADMIN_COOKIE_NAME}=${adminSessionCookieValue}; HttpOnly; SameSite=Strict; Path=/`,
+        'Cache-Control': 'no-store',
+      });
+      return res.end();
+    }
+    res.writeHead(302, {
+      Location: '/?auth_error=1',
+      'Cache-Control': 'no-store',
+    });
+    return res.end();
+  }
+
+  if (method === 'GET' && pathname === '/api/auth/check') {
+    return sendJson(res, 200, { authenticated: isAdminAuthorized(req) });
+  }
+
+  if (method === 'POST' && pathname === '/api/auth/login') {
+    try {
+      const raw = await readRawBody(req, 65536);
+      const body = raw.length > 0 ? JSON.parse(raw.toString('utf8')) : {};
+      const candidate = typeof body.token === 'string' ? body.token.trim() : '';
+      if (!safeTokenEqual(candidate, activeAdminToken)) {
+        return sendJson(res, 401, { ok: false, error: '管理 Token 无效' });
+      }
+      res.writeHead(200, {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Cache-Control': 'no-store',
+        'Set-Cookie': `${ADMIN_COOKIE_NAME}=${adminSessionCookieValue}; HttpOnly; SameSite=Strict; Path=/`,
+      });
+      return res.end(JSON.stringify({ ok: true }));
+    } catch {
+      return sendJson(res, 400, { ok: false, error: 'Invalid JSON body' });
+    }
+  }
+
+  if (method === 'POST' && pathname === '/api/auth/logout') {
+    res.writeHead(200, {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Cache-Control': 'no-store',
+      'Set-Cookie': `${ADMIN_COOKIE_NAME}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0`,
+    });
+    return res.end(JSON.stringify({ ok: true }));
+  }
+
+  if (pathname.startsWith('/api/') && !isAdminAuthorized(req)) {
+    return sendJson(res, 401, { error: 'Admin authentication required', authRequired: true });
+  }
 
   if (method === 'GET' && pathname === '/api/status') {
     return sendJson(res, 200, getPublicStatus());
@@ -2409,8 +2703,15 @@ let serversStarted = 0;
 function onServerReady() {
   serversStarted += 1;
   if (serversStarted === 2) {
-    console.log(`AI4S Bridge listening on http://${config.bridgeHost}:${config.bridgePort}`);
-    console.log(`Admin Console listening on http://${config.adminHost}:${config.adminPort}`);
+    const adminBaseUrl = `http://${formatHostForUrl(config.adminHost)}:${config.adminPort}`;
+    console.log(`AI4S Bridge listening on http://${formatHostForUrl(config.bridgeHost)}:${config.bridgePort}`);
+    console.log(`Admin Console listening on ${adminBaseUrl}`);
+    if (adminTokenIsEphemeral) {
+      console.log(`Admin Login URL: ${adminBaseUrl}/?token=${activeAdminToken}`);
+      console.log(`Admin Token saved to: ${config.adminTokenFilePath}`);
+    } else {
+      console.log('Admin Console auth enabled (via configured ADMIN_TOKEN)');
+    }
     resetKeepaliveTimer();
     quotaGuard.startPolling();
     if (getActiveWebvpnCookie() || isWebvpnUpstream()) {
@@ -2425,6 +2726,15 @@ adminServer.listen(config.adminPort, config.adminHost, onServerReady);
 function shutdown() {
   if (keepaliveTimer) clearInterval(keepaliveTimer);
   quotaGuard.stopPolling();
+  if (adminTokenIsEphemeral) {
+    try {
+      if (fs.existsSync(config.adminTokenFilePath)) {
+        fs.unlinkSync(config.adminTokenFilePath);
+      }
+    } catch {
+      // ignore cleanup error
+    }
+  }
   for (const client of sseClients) {
     try {
       client.end();

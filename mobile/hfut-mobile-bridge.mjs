@@ -118,12 +118,29 @@ function formatEnvValue(val) {
   return s;
 }
 
-function writeFileAtomic(filePath, content) {
+function writeFileAtomic(filePath, content, options = {}) {
   const dir = path.dirname(filePath);
   if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-  const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-  fs.writeFileSync(tmp, content, 'utf8');
-  fs.renameSync(tmp, filePath);
+  const tmp = `${filePath}.${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+  const mode = options?.mode;
+  try {
+    fs.writeFileSync(tmp, content, mode ? { encoding: 'utf8', mode } : 'utf8');
+    if (mode && process.platform !== 'win32') {
+      fs.chmodSync(tmp, mode);
+    }
+    fs.renameSync(tmp, filePath);
+  } catch (err) {
+    try {
+      if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
+    } catch {
+      // ignore cleanup error
+    }
+    throw err;
+  }
+}
+
+function formatHostForUrl(host) {
+  return host.includes(':') && !host.startsWith('[') ? `[${host}]` : host;
 }
 
 // ---------------- 配置管理 ----------------
@@ -144,11 +161,19 @@ function loadInitialConfig() {
     ? cookieFileSetting
     : path.resolve(path.dirname(ENV_FILE), cookieFileSetting);
 
+  const adminTokenFileSetting = process.env.ADMIN_TOKEN_FILE || pick('ADMIN_TOKEN_FILE', '.admin_token');
+  const resolvedAdminTokenFile = path.isAbsolute(adminTokenFileSetting)
+    ? adminTokenFileSetting
+    : path.resolve(path.dirname(ENV_FILE), adminTokenFileSetting);
+
   return {
     bridgeHost: pick('BRIDGE_HOST', '127.0.0.1').trim(),
     bridgePort: Number(pick('BRIDGE_PORT', '18433')) || 18433,
     adminHost: pick('ADMIN_HOST', '127.0.0.1').trim(),
     adminPort: Number(pick('ADMIN_PORT', '18434')) || 18434,
+    adminToken: pick('ADMIN_TOKEN', '').trim(),
+    adminTokenFileSetting,
+    adminTokenFilePath: resolvedAdminTokenFile,
     upstreamBaseUrl: pick('UPSTREAM_BASE_URL', 'http://172.31.243.207').trim().replace(/\/+$/, ''),
     ai4sApiKey: pick('AI4S_API_KEY', '').trim(),
     bridgeToken: pick('BRIDGE_TOKEN', '').trim(),
@@ -170,6 +195,22 @@ if (!isLoopbackHost(config.bridgeHost)) {
 if (!isLoopbackHost(config.adminHost)) {
   console.error(`[FATAL] 拒绝启动：手机端 ADMIN_HOST=${config.adminHost} 仅允许 127.0.0.1 或 ::1。`);
   process.exit(1);
+}
+
+const adminTokenIsEphemeral = !config.adminToken;
+const activeAdminToken = config.adminToken || `adm_${crypto.randomBytes(24).toString('hex')}`;
+const adminSessionCookieValue = crypto
+  .createHmac('sha256', activeAdminToken)
+  .update('hfut-ai4s-admin-session-v1')
+  .digest('hex');
+const ADMIN_COOKIE_NAME = 'hfut_admin_session';
+
+if (adminTokenIsEphemeral) {
+  try {
+    writeFileAtomic(config.adminTokenFilePath, `${activeAdminToken}\n`, { mode: 0o600 });
+  } catch (err) {
+    console.warn(`[WARN] 写入临时管理Token文件失败: ${err.message}`);
+  }
 }
 
 let cachedFileCookie = '';
@@ -267,6 +308,7 @@ function saveConfigPatch(patch) {
     `BRIDGE_PORT=${formatEnvValue(config.bridgePort)}`,
     `ADMIN_HOST=${formatEnvValue(config.adminHost)}`,
     `ADMIN_PORT=${formatEnvValue(config.adminPort)}`,
+    `ADMIN_TOKEN=${formatEnvValue(config.adminToken)}`,
     `UPSTREAM_BASE_URL=${formatEnvValue(config.upstreamBaseUrl)}`,
     `AI4S_API_KEY=${formatEnvValue(config.ai4sApiKey)}`,
     `BRIDGE_TOKEN=${formatEnvValue(config.bridgeToken)}`,
@@ -966,14 +1008,64 @@ function getPublicStatus() {
   };
 }
 
-function isAllowedLocalHostHeader(hostHeader) {
+function isAllowedLocalHostHeader(hostHeader, expectedPort = config.adminPort) {
   if (typeof hostHeader !== 'string') return false;
-  return /^(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/i.test(hostHeader.trim());
+  const match = hostHeader.trim().match(/^(127\.0\.0\.1|localhost|\[::1\])(?::(\d+))?$/i);
+  if (!match) return false;
+  const port = match[2] ? Number(match[2]) : 80;
+  return port === Number(expectedPort);
 }
 
-function isAllowedLocalOrigin(originHeader) {
+function isAllowedLocalOrigin(originHeader, expectedPort = config.adminPort) {
   if (!originHeader) return true;
-  return /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/i.test(originHeader.trim());
+  const match = String(originHeader)
+    .trim()
+    .match(/^(https?):\/\/(127\.0\.0\.1|localhost|\[::1\])(?::(\d+))?$/i);
+  if (!match) return false;
+  const port = match[3] ? Number(match[3]) : (match[1].toLowerCase() === 'https' ? 443 : 80);
+  return port === Number(expectedPort);
+}
+
+function isAllowedSecFetchSite(secFetchSite) {
+  if (!secFetchSite) return true;
+  const normalized = String(secFetchSite).trim().toLowerCase();
+  return normalized === 'same-origin' || normalized === 'none';
+}
+
+function isJsonContentType(contentTypeHeader) {
+  return typeof contentTypeHeader === 'string' && /^application\/json(?:\s*;|$)/i.test(contentTypeHeader.trim());
+}
+
+function parseCookies(cookieHeader) {
+  const out = {};
+  if (typeof cookieHeader !== 'string' || !cookieHeader) return out;
+  for (const part of cookieHeader.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx <= 0) continue;
+    const k = part.slice(0, idx).trim();
+    const v = part.slice(idx + 1).trim();
+    if (k) out[k] = v;
+  }
+  return out;
+}
+
+function isAdminAuthorized(req) {
+  const xAdminToken = req.headers['x-admin-token'];
+  if (typeof xAdminToken === 'string' && safeTokenEqual(xAdminToken.trim(), activeAdminToken)) {
+    return true;
+  }
+  const auth = req.headers.authorization;
+  if (typeof auth === 'string') {
+    const match = auth.match(/^Bearer\s+(.+)$/i);
+    if (match && safeTokenEqual(match[1].trim(), activeAdminToken)) {
+      return true;
+    }
+  }
+  const cookies = parseCookies(req.headers.cookie);
+  if (cookies[ADMIN_COOKIE_NAME] && safeTokenEqual(cookies[ADMIN_COOKIE_NAME], adminSessionCookieValue)) {
+    return true;
+  }
+  return false;
 }
 
 const ADMIN_HTML = `<!doctype html>
@@ -1075,6 +1167,17 @@ const ADMIN_HTML = `<!doctype html>
 </head>
 <body>
 <div class="wrap">
+  <div id="authCard" class="card" style="display:none;">
+    <h2>管理员验证</h2>
+    <div class="meta">请输入管理 Token。未设置 <code>ADMIN_TOKEN</code> 时，请查看启动日志登录链接或 <code>.admin_token</code> 文件。</div>
+    <label for="adminTokenInput">管理 Token</label>
+    <input id="adminTokenInput" type="password" autocomplete="current-password" placeholder="adm_... 或 ADMIN_TOKEN">
+    <div class="row">
+      <button id="adminLoginBtn" type="button">验证进入</button>
+    </div>
+    <div id="authToast" class="toast"></div>
+  </div>
+  <div id="mainContent" style="display:flex;flex-direction:column;gap:12px;">
   <div class="card">
     <h1><span>合工大 AI4S 手机保活桥</span><span id="statusBadge" class="badge">检测中</span></h1>
     <div id="statusDesc" class="meta">正在读取状态...</div>
@@ -1129,6 +1232,7 @@ const ADMIN_HTML = `<!doctype html>
     <h2>最近日志（最多20条）</h2>
     <div id="logsBox" class="logs"><div class="meta">暂无日志</div></div>
   </div>
+  </div>
 </div>
 
 <script>
@@ -1136,6 +1240,16 @@ const BOOKMARKLET = "javascript:prompt('复制WebVPN Cookie',document.cookie)";
 const $ = (id) => document.getElementById(id);
 
 function setToast(msg) { $('toast').textContent = msg || ''; }
+function showAuth(msg) {
+  $('authCard').style.display = 'block';
+  $('mainContent').style.display = 'none';
+  $('authToast').textContent = msg || '';
+}
+function hideAuth() {
+  $('authCard').style.display = 'none';
+  $('mainContent').style.display = 'flex';
+  $('authToast').textContent = '';
+}
 
 async function copyText(txt, label) {
   try {
@@ -1172,15 +1286,43 @@ function render(data) {
 
 async function fetchStatus() {
   const r = await fetch('/api/status');
+  if (r.status === 401) {
+    showAuth('管理员登录已失效，请重新输入管理 Token');
+    return;
+  }
   render(await r.json());
 }
+
+$('adminLoginBtn').onclick = async () => {
+  const token = $('adminTokenInput').value.trim();
+  if (!token) return ($('authToast').textContent = '请输入管理 Token');
+  try {
+    const r = await fetch('/api/auth/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token }),
+    });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(j.error || '验证失败');
+    $('adminTokenInput').value = '';
+    hideAuth();
+    await fetchStatus();
+  } catch (e) {
+    $('authToast').textContent = e.message;
+  }
+};
 
 $('refreshBtn').onclick = () => fetchStatus().catch((e) => setToast(e.message));
 $('keepaliveBtn').onclick = async () => {
   $('keepaliveBtn').disabled = true;
   setToast('正在检测 WebVPN...');
   try {
-    const r = await fetch('/api/keepalive', { method: 'POST' });
+    const r = await fetch('/api/keepalive', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}',
+    });
+    if (r.status === 401) return showAuth('管理员登录已失效，请重新输入管理 Token');
     const j = await r.json();
     setToast(j.webvpn?.lastMessage || '检测完成');
     await fetchStatus();
@@ -1201,6 +1343,7 @@ $('saveCookieBtn').onclick = async () => {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ rawCookieOrCurl: val, checkNow: true }),
     });
+    if (r.status === 401) return showAuth('管理员登录已失效，请重新输入管理 Token');
     const j = await r.json();
     if (!r.ok) throw new Error(j.error || '保存失败');
     $('cookieInput').value = '';
@@ -1226,6 +1369,7 @@ $('saveAdvBtn').onclick = async () => {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
     });
+    if (r.status === 401) return showAuth('管理员登录已失效，请重新输入管理 Token');
     const j = await r.json();
     if (!r.ok) throw new Error(j.error || '保存失败');
     $('ai4sKeyInput').value = '';
@@ -1241,21 +1385,100 @@ $('copyUrlBtn').onclick = () => copyText($('v1Url').textContent, ' Base URL');
 $('copyModelsBtn').onclick = () => copyText($('modelList').textContent, '模型列表');
 $('copyBookmarkBtn').onclick = () => copyText(BOOKMARKLET, '书签脚本');
 
-fetchStatus().catch(() => {});
+async function bootstrap() {
+  const params = new URLSearchParams(window.location.search);
+  const authError = params.get('auth_error') === '1';
+  if (authError) {
+    params.delete('auth_error');
+    const qs = params.toString();
+    window.history.replaceState({}, '', window.location.pathname + (qs ? '?' + qs : ''));
+  }
+  try {
+    const r = await fetch('/api/auth/check');
+    const j = await r.json().catch(() => ({}));
+    if (j.authenticated) {
+      hideAuth();
+      return fetchStatus();
+    }
+  } catch {}
+  showAuth(authError ? '登录链接中的管理 Token 无效，请重新输入' : '');
+}
+bootstrap();
 </script>
 </body>
 </html>`;
 
 async function handleAdminRequest(req, res) {
-  const reqUrl = new URL(req.url || '/', 'http://localhost');
+  const reqUrl = new URL(req.url || '/', 'http://127.0.0.1');
   const pathname = reqUrl.pathname;
   const method = (req.method || 'GET').toUpperCase();
 
   if (!isAllowedLocalHostHeader(req.headers.host || '')) {
     return sendJson(res, 403, { error: 'Forbidden host' });
   }
-  if (!isAllowedLocalOrigin(req.headers.origin || '')) {
-    return sendJson(res, 403, { error: 'Forbidden origin' });
+  if (method !== 'GET' && method !== 'HEAD') {
+    if (!isAllowedLocalOrigin(req.headers.origin || '')) {
+      return sendJson(res, 403, { error: 'Forbidden origin' });
+    }
+    if (!isAllowedSecFetchSite(req.headers['sec-fetch-site'])) {
+      return sendJson(res, 403, { error: 'Forbidden cross-origin request' });
+    }
+    if (pathname.startsWith('/api/') && !isJsonContentType(req.headers['content-type'])) {
+      return sendJson(res, 415, { error: 'Content-Type must be application/json' });
+    }
+  }
+
+  if (method === 'GET' && pathname === '/' && reqUrl.searchParams.has('token')) {
+    const candidate = reqUrl.searchParams.get('token') || '';
+    if (safeTokenEqual(candidate.trim(), activeAdminToken)) {
+      res.writeHead(302, {
+        Location: '/',
+        'Set-Cookie': `${ADMIN_COOKIE_NAME}=${adminSessionCookieValue}; HttpOnly; SameSite=Strict; Path=/`,
+        'Cache-Control': 'no-store',
+      });
+      return res.end();
+    }
+    res.writeHead(302, {
+      Location: '/?auth_error=1',
+      'Cache-Control': 'no-store',
+    });
+    return res.end();
+  }
+
+  if (method === 'GET' && pathname === '/api/auth/check') {
+    return sendJson(res, 200, { authenticated: isAdminAuthorized(req) });
+  }
+
+  if (method === 'POST' && pathname === '/api/auth/login') {
+    try {
+      const raw = await readRawBody(req, 65536);
+      const body = raw.length > 0 ? JSON.parse(raw.toString('utf8')) : {};
+      const candidate = typeof body.token === 'string' ? body.token.trim() : '';
+      if (!safeTokenEqual(candidate, activeAdminToken)) {
+        return sendJson(res, 401, { ok: false, error: '管理 Token 无效' });
+      }
+      res.writeHead(200, {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Cache-Control': 'no-store',
+        'Set-Cookie': `${ADMIN_COOKIE_NAME}=${adminSessionCookieValue}; HttpOnly; SameSite=Strict; Path=/`,
+      });
+      return res.end(JSON.stringify({ ok: true }));
+    } catch {
+      return sendJson(res, 400, { ok: false, error: 'Invalid JSON body' });
+    }
+  }
+
+  if (method === 'POST' && pathname === '/api/auth/logout') {
+    res.writeHead(200, {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Cache-Control': 'no-store',
+      'Set-Cookie': `${ADMIN_COOKIE_NAME}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0`,
+    });
+    return res.end(JSON.stringify({ ok: true }));
+  }
+
+  if (pathname.startsWith('/api/') && !isAdminAuthorized(req)) {
+    return sendJson(res, 401, { error: 'Admin authentication required', authRequired: true });
   }
 
   if (method === 'GET' && pathname === '/') {
@@ -1348,12 +1571,19 @@ const adminServer = http.createServer((req, res) => {
 });
 
 bridgeServer.listen(config.bridgePort, config.bridgeHost, () => {
-  console.log(`[BRIDGE] 转发桥已启动: http://${config.bridgeHost}:${config.bridgePort}`);
+  console.log(`[BRIDGE] 转发桥已启动: http://${formatHostForUrl(config.bridgeHost)}:${config.bridgePort}`);
   console.log(`[BRIDGE] 上游模式: ${isWebvpnUpstream() ? 'WebVPN' : '直连'} (${config.upstreamBaseUrl})`);
 });
 
 adminServer.listen(config.adminPort, config.adminHost, () => {
-  console.log(`[ADMIN] 手机控制台已启动: http://${config.adminHost}:${config.adminPort}`);
+  const adminBaseUrl = `http://${formatHostForUrl(config.adminHost)}:${config.adminPort}`;
+  console.log(`[ADMIN] 手机控制台已启动: ${adminBaseUrl}`);
+  if (adminTokenIsEphemeral) {
+    console.log(`[ADMIN] 一次性登录链接: ${adminBaseUrl}/?token=${activeAdminToken}`);
+    console.log(`[ADMIN] 管理Token已写入: ${config.adminTokenFilePath}`);
+  } else {
+    console.log('[ADMIN] 手机控制台鉴权已启用（使用配置的 ADMIN_TOKEN）');
+  }
 });
 
 resetKeepaliveTimer();
@@ -1367,6 +1597,15 @@ if (process.env.DISABLE_STARTUP_KEEPALIVE !== '1') {
 
 function shutdown() {
   if (keepaliveTimer) clearInterval(keepaliveTimer);
+  if (adminTokenIsEphemeral) {
+    try {
+      if (fs.existsSync(config.adminTokenFilePath)) {
+        fs.unlinkSync(config.adminTokenFilePath);
+      }
+    } catch {
+      // ignore cleanup error
+    }
+  }
   bridgeServer.close();
   adminServer.close();
   process.exit(0);

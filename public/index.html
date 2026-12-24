@@ -537,6 +537,25 @@
     </main>
   </div>
 
+  <div id="adminAuthOverlay" class="auth-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="adminAuthTitle">
+    <div class="auth-card">
+      <h2 id="adminAuthTitle">管理员验证</h2>
+      <p class="field-hint">
+        请输入本地管理 Token 以访问控制台。若未配置 <code>.env</code> 中的 <code>ADMIN_TOKEN</code>，请查看启动终端输出的登录链接或本机 <code>.admin_token</code> 文件。
+      </p>
+      <form id="adminAuthForm" class="form-grid">
+        <div class="field">
+          <label for="adminTokenInput" class="field-label">管理 Token</label>
+          <input id="adminTokenInput" type="password" autocomplete="current-password" placeholder="adm_... 或 ADMIN_TOKEN" required />
+        </div>
+        <div id="adminAuthError" class="auth-error hidden"></div>
+        <div class="row-actions">
+          <button id="btnAdminLogin" class="btn btn-primary" type="submit">验证并进入控制台</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
   <div id="toast" class="toast hidden"></div>
   <script src="/app.js"></script>
 </body>

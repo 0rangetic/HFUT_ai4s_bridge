@@ -15,6 +15,7 @@ const MOCK_PORT = 29535;
 
 const API_KEY = 'sk-quota-test-key-123456';
 const BRIDGE_TOKEN = 'ai4s-quota-test-token-123456';
+const ADMIN_TOKEN = 'adm-quota-test-token-123456';
 
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hfut-quota-test-'));
 const tmpEnv = path.join(tmpDir, '.env');
@@ -30,6 +31,7 @@ fs.writeFileSync(
     `BRIDGE_PORT=${BRIDGE_PORT}`,
     'ADMIN_HOST=127.0.0.1',
     `ADMIN_PORT=${ADMIN_PORT}`,
+    `ADMIN_TOKEN=${ADMIN_TOKEN}`,
     `UPSTREAM_BASE_URL=http://127.0.0.1:${MOCK_PORT}`,
     `AI4S_API_KEY=${API_KEY}`,
     `BRIDGE_TOKEN=${BRIDGE_TOKEN}`,
@@ -52,6 +54,9 @@ const keyBalanceMap = new Map([
 ]);
 let mockChatCalls = 0;
 const seenChatKeys = [];
+let mockChatDelayMs = 0;
+let mockChatStatus = 200;
+let mockChatStreamMode = false;
 
 const mockServer = http.createServer((req, res) => {
   const chunks = [];
@@ -70,19 +75,57 @@ const mockServer = http.createServer((req, res) => {
     if (reqUrl.pathname === '/v1/chat/completions') {
       mockChatCalls += 1;
       seenChatKeys.push(bearer);
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      return res.end(
-        JSON.stringify({
-          id: 'chatcmpl-quota',
-          object: 'chat.completion',
-          choices: [{ index: 0, message: { role: 'assistant', content: 'ok' } }],
-          usage: {
-            prompt_tokens: 10,
-            completion_tokens: 20,
-            total_tokens: 30,
-          },
-        })
-      );
+
+      if (mockChatStatus !== 200) {
+        res.writeHead(mockChatStatus, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({ error: { message: `mock error ${mockChatStatus}` } }));
+      }
+
+      if (mockChatStreamMode) {
+        res.writeHead(200, {
+          'Content-Type': 'text/event-stream; charset=utf-8',
+          'Cache-Control': 'no-cache',
+        });
+        if (typeof res.flushHeaders === 'function') res.flushHeaders();
+        let sent = 0;
+        const timer = setInterval(() => {
+          if (res.writableEnded || res.destroyed) {
+            clearInterval(timer);
+            return;
+          }
+          sent += 1;
+          res.write(`data: ${JSON.stringify({ id: 'chatcmpl-sse', choices: [{ index: 0, delta: { content: '你'.repeat(5) } }] })}\n\n`);
+          if (sent >= 20) {
+            clearInterval(timer);
+            res.write('data: [DONE]\n\n');
+            res.end();
+          }
+        }, 60);
+        res.on('close', () => {
+          if (!res.writableEnded) clearInterval(timer);
+        });
+        return;
+      }
+
+      const sendOk = () => {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            id: 'chatcmpl-quota',
+            object: 'chat.completion',
+            choices: [{ index: 0, message: { role: 'assistant', content: 'ok' } }],
+            usage: {
+              prompt_tokens: 10,
+              completion_tokens: 20,
+              total_tokens: 30,
+            },
+          })
+        );
+      };
+      if (mockChatDelayMs > 0) {
+        return setTimeout(sendOk, mockChatDelayMs);
+      }
+      return sendOk();
     }
 
     res.writeHead(404, { 'Content-Type': 'application/json' });
@@ -91,9 +134,13 @@ const mockServer = http.createServer((req, res) => {
 });
 
 function httpReq({ port, method = 'GET', path: reqPath, headers = {}, body = null }) {
+  const reqHeaders = { ...headers };
+  if (port === ADMIN_PORT && !('X-Admin-Token' in reqHeaders) && !('x-admin-token' in reqHeaders)) {
+    reqHeaders['X-Admin-Token'] = ADMIN_TOKEN;
+  }
   return new Promise((resolve, reject) => {
     const req = http.request(
-      { hostname: '127.0.0.1', port, method, path: reqPath, headers, timeout: 10000 },
+      { hostname: '127.0.0.1', port, method, path: reqPath, headers: reqHeaders, timeout: 10000 },
       (res) => {
         const chunks = [];
         res.on('data', (c) => chunks.push(c));
@@ -365,7 +412,209 @@ try {
   assert.equal(blockedAll.status, 429);
   assert.equal(mockChatCalls, callsBeforeAllTripped);
 
-  console.log('ALL QUOTA GUARD TESTS PASSED (8/8)');
+  // 9. 并发突发（显式 max_tokens=40，maxDailyTokens=100）：仅放行 2 个，其余 3 个立即 429
+  keyBalanceMap.set(KEY_A, 20);
+  keyBalanceMap.set(KEY_B, 20);
+  await httpReq({
+    port: ADMIN_PORT,
+    method: 'POST',
+    path: '/api/quota/config',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ maxDailyTokens: 100, maxTotalTokens: 0 }),
+  });
+  await httpReq({
+    port: ADMIN_PORT,
+    method: 'POST',
+    path: '/api/quota/reset',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ untrip: true }),
+  });
+
+  mockChatStatus = 200;
+  mockChatStreamMode = false;
+  mockChatDelayMs = 200;
+  const callsBeforeS9 = mockChatCalls;
+  const burst9 = await Promise.all(
+    Array.from({ length: 5 }, () =>
+      httpReq({
+        port: BRIDGE_PORT,
+        method: 'POST',
+        path: '/v1/chat/completions',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${BRIDGE_TOKEN}`,
+        },
+        body: JSON.stringify({
+          model: 'Qwen3.8-Flash',
+          messages: [{ role: 'user', content: 'hi' }],
+          max_tokens: 40,
+        }),
+      })
+    )
+  );
+  mockChatDelayMs = 0;
+  assert.equal(burst9.filter((r) => r.status === 200).length, 2);
+  assert.equal(burst9.filter((r) => r.status === 429).length, 3);
+  assert.equal(mockChatCalls - callsBeforeS9, 2);
+  const qAfterS9 = await httpReq({ port: ADMIN_PORT, path: '/api/quota' });
+  assert.equal(qAfterS9.json.runtime.reservedTokens, 0);
+  assert.equal(qAfterS9.json.runtime.inFlightCount, 0);
+
+  // 10. 并发突发（未指定 max_tokens，小预算 maxDailyTokens=50）：仅放行 1 个，其余 4 个 429
+  await httpReq({
+    port: ADMIN_PORT,
+    method: 'POST',
+    path: '/api/quota/config',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ maxDailyTokens: 50, maxTotalTokens: 0 }),
+  });
+  await httpReq({
+    port: ADMIN_PORT,
+    method: 'POST',
+    path: '/api/quota/reset',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ untrip: true }),
+  });
+
+  mockChatDelayMs = 200;
+  const callsBeforeS10 = mockChatCalls;
+  const burst10 = await Promise.all(
+    Array.from({ length: 5 }, () =>
+      httpReq({
+        port: BRIDGE_PORT,
+        method: 'POST',
+        path: '/v1/chat/completions',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${BRIDGE_TOKEN}`,
+        },
+        body: JSON.stringify({
+          model: 'Qwen3.8-Flash',
+          messages: [{ role: 'user', content: 'hi' }],
+        }),
+      })
+    )
+  );
+  mockChatDelayMs = 0;
+  assert.equal(burst10.filter((r) => r.status === 200).length, 1);
+  assert.equal(burst10.filter((r) => r.status === 429).length, 4);
+  assert.equal(mockChatCalls - callsBeforeS10, 1);
+  const qAfterS10 = await httpReq({ port: ADMIN_PORT, path: '/api/quota' });
+  assert.equal(qAfterS10.json.runtime.reservedTokens, 0);
+  assert.equal(qAfterS10.json.runtime.inFlightCount, 0);
+
+  // 11. 上游返回 400 / 500 失败回滚：预留释放且不累计 dailyTokens
+  await httpReq({
+    port: ADMIN_PORT,
+    method: 'POST',
+    path: '/api/quota/config',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ maxDailyTokens: 500, maxTotalTokens: 0 }),
+  });
+  await httpReq({
+    port: ADMIN_PORT,
+    method: 'POST',
+    path: '/api/quota/reset',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ untrip: true }),
+  });
+  // Ensure pool keys are healthy (reset both)
+  const poolState11 = await httpReq({ port: ADMIN_PORT, path: '/api/pool' });
+  for (const k of poolState11.json.keys) {
+    await httpReq({
+      port: ADMIN_PORT,
+      method: 'POST',
+      path: '/api/pool/keys/reset',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: k.id }),
+    });
+  }
+
+  for (const errStatus of [400, 500]) {
+    mockChatStatus = errStatus;
+    const errRes = await httpReq({
+      port: BRIDGE_PORT,
+      method: 'POST',
+      path: '/v1/chat/completions',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${BRIDGE_TOKEN}`,
+      },
+      body: JSON.stringify({
+        model: 'Qwen3.8-Flash',
+        messages: [{ role: 'user', content: 'hi' }],
+        max_tokens: 40,
+      }),
+    });
+    assert.equal(errRes.status, errStatus);
+    const qAfterErr = await httpReq({ port: ADMIN_PORT, path: '/api/quota' });
+    assert.equal(qAfterErr.json.runtime.reservedTokens, 0);
+    assert.equal(qAfterErr.json.runtime.inFlightCount, 0);
+    assert.equal(qAfterErr.json.runtime.dailyTokens, 0);
+  }
+  mockChatStatus = 200;
+
+  // Reset pool keys after 500 put them in cooldown
+  const poolAfter500 = await httpReq({ port: ADMIN_PORT, path: '/api/pool' });
+  for (const k of poolAfter500.json.keys) {
+    await httpReq({
+      port: ADMIN_PORT,
+      method: 'POST',
+      path: '/api/pool/keys/reset',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: k.id }),
+    });
+  }
+
+  // 12. 客户端 SSE 中途断连：释放预留并结算已产生/输入 Token（而非 0）
+  await httpReq({
+    port: ADMIN_PORT,
+    method: 'POST',
+    path: '/api/quota/reset',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ untrip: true }),
+  });
+  mockChatStreamMode = true;
+  await new Promise((resolve) => {
+    const req = http.request(
+      {
+        hostname: '127.0.0.1',
+        port: BRIDGE_PORT,
+        method: 'POST',
+        path: '/v1/chat/completions',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${BRIDGE_TOKEN}`,
+        },
+      },
+      (res) => {
+        let chunksSeen = 0;
+        res.on('data', () => {
+          chunksSeen += 1;
+          if (chunksSeen >= 2) {
+            req.destroy();
+            setTimeout(resolve, 250);
+          }
+        });
+      }
+    );
+    req.on('error', () => {});
+    req.end(
+      JSON.stringify({
+        model: 'Qwen3.8-Flash',
+        messages: [{ role: 'user', content: '请写一段很长的代码解释' }],
+        stream: true,
+        max_tokens: 200,
+      })
+    );
+  });
+  mockChatStreamMode = false;
+  const qAfterAbort = await httpReq({ port: ADMIN_PORT, path: '/api/quota' });
+  assert.equal(qAfterAbort.json.runtime.reservedTokens, 0);
+  assert.equal(qAfterAbort.json.runtime.inFlightCount, 0);
+  assert.ok(qAfterAbort.json.runtime.dailyTokens > 0, `Expected partial tokens > 0 after SSE abort, got ${qAfterAbort.json.runtime.dailyTokens}`);
+
+  console.log('ALL QUOTA GUARD TESTS PASSED (12/12)');
 } finally {
   if (bridgeProc) {
     bridgeProc.kill('SIGTERM');

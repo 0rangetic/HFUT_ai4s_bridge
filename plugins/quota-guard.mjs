@@ -122,6 +122,83 @@ function sanitizeKeyState(raw, fallbackName = '') {
   };
 }
 
+export function estimateTextTokens(text) {
+  if (!text || typeof text !== 'string') return 0;
+  let nonAscii = 0;
+  let ascii = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    if (text.charCodeAt(i) > 127) {
+      nonAscii += 1;
+    } else {
+      ascii += 1;
+    }
+  }
+  return Math.ceil(nonAscii * 0.9 + ascii * 0.25);
+}
+
+function collectTextParts(value, parts) {
+  if (typeof value === 'string') {
+    if (value) parts.push(value);
+    return;
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      collectTextParts(item, parts);
+    }
+    return;
+  }
+  if (value && typeof value === 'object') {
+    if (typeof value.text === 'string' && value.text) {
+      parts.push(value.text);
+    }
+    if (value.content !== undefined) {
+      collectTextParts(value.content, parts);
+    }
+  }
+}
+
+function extractPromptText(parsedBody) {
+  if (!parsedBody || typeof parsedBody !== 'object') return '';
+  const parts = [];
+  if (parsedBody.system !== undefined) collectTextParts(parsedBody.system, parts);
+  if (parsedBody.messages !== undefined) collectTextParts(parsedBody.messages, parts);
+  if (parsedBody.input !== undefined) collectTextParts(parsedBody.input, parts);
+  if (parsedBody.prompt !== undefined) collectTextParts(parsedBody.prompt, parts);
+  return parts.join('\n');
+}
+
+export function estimateRequestTokens(parsedBody, rawBodyLength = 0, defaultOutputReserve = 512) {
+  const promptText = extractPromptText(parsedBody);
+  const promptEstimate = estimateTextTokens(promptText);
+  const rawBytes = Math.max(0, Number(rawBodyLength) || 0);
+  const promptTokens = Math.max(
+    1,
+    promptEstimate || (rawBytes > 0 ? Math.ceil(rawBytes / 4) : 1)
+  );
+
+  const rawMax =
+    parsedBody?.max_completion_tokens ??
+    parsedBody?.max_output_tokens ??
+    parsedBody?.max_tokens;
+  const maxNum = Number(rawMax);
+  const hasExplicitMaxTokens =
+    rawMax !== undefined &&
+    rawMax !== null &&
+    rawMax !== '' &&
+    Number.isFinite(maxNum) &&
+    maxNum > 0;
+  const outputReserve = hasExplicitMaxTokens
+    ? Math.floor(maxNum)
+    : Math.max(1, Math.floor(Number(defaultOutputReserve) || 512));
+
+  return {
+    promptTokens,
+    outputReserve,
+    estimatedTokens: promptTokens + outputReserve,
+    hasExplicitMaxTokens,
+  };
+}
+
 function createDefaultState() {
   return {
     config: {
@@ -134,6 +211,7 @@ function createDefaultState() {
       pollIntervalSec: 60,
       maxDailyTokens: 0,
       maxTotalTokens: 0,
+      defaultReserveTokens: 512,
     },
     runtime: {
       tripped: false,
@@ -163,6 +241,11 @@ function sanitizeState(raw) {
     cfg.minRemainingBalance === null || cfg.minRemainingBalance === ''
       ? null
       : Number(cfg.minRemainingBalance);
+  const rawDefaultReserve = Number(cfg.defaultReserveTokens ?? def.config.defaultReserveTokens);
+  const defaultReserveTokens =
+    Number.isFinite(rawDefaultReserve) && rawDefaultReserve >= 1
+      ? Math.floor(rawDefaultReserve)
+      : def.config.defaultReserveTokens;
 
   const keyStates = {};
   if (rt.keyStates && typeof rt.keyStates === 'object') {
@@ -184,6 +267,7 @@ function sanitizeState(raw) {
       pollIntervalSec: Math.max(0, Number(cfg.pollIntervalSec ?? def.config.pollIntervalSec) || 0),
       maxDailyTokens: Math.max(0, Math.floor(Number(cfg.maxDailyTokens ?? 0) || 0)),
       maxTotalTokens: Math.max(0, Math.floor(Number(cfg.maxTotalTokens ?? 0) || 0)),
+      defaultReserveTokens,
     },
     runtime: {
       tripped: Boolean(rt.tripped),
@@ -252,6 +336,9 @@ export function createQuotaGuard({
 
   let pollTimer = null;
   let checkInFlight = null;
+  const activeReservations = new Map(); // id -> { tokens, promptTokens, createdAt }
+  let reservedTokens = 0;
+  let nextReservationSeq = 1;
 
   function saveState() {
     if (!filePath) return;
@@ -384,6 +471,121 @@ export function createQuotaGuard({
       saveState();
       onStateChange(getPublicState());
     }
+  }
+
+  function reserveBeforeRequest({
+    promptTokens = 0,
+    outputReserve = 0,
+    estimatedTokens = 0,
+    hasExplicitMaxTokens = false,
+  } = {}) {
+    const rolled = rollDailyIfNeeded();
+    if (rolled) saveState();
+    if (!state.config.enabled) {
+      return { allowed: true, reservationId: null, reservedTokens: 0 };
+    }
+    if (state.runtime.tripped) {
+      return {
+        allowed: false,
+        reason: state.runtime.tripReason || '已达到额度上限，转发桥已熔断保护',
+      };
+    }
+    const tokenReason = checkTokenLimitsAndMaybeTrip();
+    if (tokenReason) {
+      return { allowed: false, reason: tokenReason };
+    }
+
+    const rawPrompt = Number(promptTokens) || 0;
+    const rawEst = Number(estimatedTokens) || 0;
+    const pTok = rawPrompt > 0 ? Math.floor(rawPrompt) : (rawEst > 0 ? 0 : 1);
+    const fallbackOut = Number(outputReserve) || state.config.defaultReserveTokens || 512;
+    const desired = Math.max(1, Math.floor(rawEst > 0 ? rawEst : pTok + fallbackOut));
+
+    const remainingDaily =
+      state.config.maxDailyTokens > 0
+        ? Math.max(0, state.config.maxDailyTokens - (state.runtime.dailyTokens + reservedTokens))
+        : Infinity;
+    const remainingTotal =
+      state.config.maxTotalTokens > 0
+        ? Math.max(0, state.config.maxTotalTokens - (state.runtime.totalTokens + reservedTokens))
+        : Infinity;
+    const remaining = Math.min(remainingDaily, remainingTotal);
+
+    let actualReserve = desired;
+    if (remaining !== Infinity) {
+      if (remaining <= 0) {
+        return {
+          allowed: false,
+          reason: '当前在途请求预留额度已达上限，请等待在途请求完成后重试',
+        };
+      }
+      if (pTok > remaining) {
+        return {
+          allowed: false,
+          reason: `本次请求输入预估 (${pTok} tokens) 超过剩余可用额度 (${remaining} tokens)`,
+        };
+      }
+      if (hasExplicitMaxTokens && desired > remaining) {
+        return {
+          allowed: false,
+          reason: `本次请求预估上限 (${desired} tokens) 超过剩余可用额度 (${remaining} tokens)`,
+        };
+      }
+      if (!hasExplicitMaxTokens && desired > remaining) {
+        if (reservedTokens > 0) {
+          return {
+            allowed: false,
+            reason: `当前已有在途请求占用额度，剩余可用额度 (${remaining} tokens) 不足以并发放行`,
+          };
+        }
+        actualReserve = remaining;
+      } else {
+        actualReserve = desired;
+      }
+    }
+
+    const reservationId = `r_${nextReservationSeq}`;
+    nextReservationSeq += 1;
+    activeReservations.set(reservationId, {
+      tokens: actualReserve,
+      promptTokens: pTok,
+      createdAt: Date.now(),
+    });
+    reservedTokens += actualReserve;
+    onStateChange(getPublicState());
+    return { allowed: true, reservationId, reservedTokens: actualReserve };
+  }
+
+  function releaseReservation(reservationId) {
+    if (!reservationId || !activeReservations.has(reservationId)) return false;
+    const entry = activeReservations.get(reservationId);
+    activeReservations.delete(reservationId);
+    reservedTokens = Math.max(0, reservedTokens - entry.tokens);
+    onStateChange(getPublicState());
+    return true;
+  }
+
+  function settleReservation(
+    reservationId,
+    { keyId = '', keyName = '', inputTokens = 0, outputTokens = 0, totalTokens = 0 } = {}
+  ) {
+    if (reservationId !== null && reservationId !== undefined) {
+      if (!activeReservations.has(reservationId)) return false;
+      const entry = activeReservations.get(reservationId);
+      activeReservations.delete(reservationId);
+      reservedTokens = Math.max(0, reservedTokens - entry.tokens);
+    }
+
+    const inTok = Math.max(0, Math.floor(Number(inputTokens) || 0));
+    const outTok = Math.max(0, Math.floor(Number(outputTokens) || 0));
+    const totTok = Math.max(0, Math.floor(Number(totalTokens) || 0));
+    const delta = totTok > 0 ? totTok : inTok + outTok;
+    if (delta > 0) {
+      recordUsage({ keyId, keyName, inputTokens: inTok, outputTokens: outTok, totalTokens: totTok });
+    } else {
+      onStateChange(getPublicState());
+    }
+    return true;
   }
 
   function resolveBalanceTargetUrl() {
@@ -623,6 +825,11 @@ export function createQuotaGuard({
       if (!Number.isFinite(t) || t < 0) throw new Error('累计Token上限不能为负数');
       state.config.maxTotalTokens = Math.floor(t);
     }
+    if (patch.defaultReserveTokens !== undefined) {
+      const r = Number(patch.defaultReserveTokens);
+      if (!Number.isFinite(r) || r < 1) throw new Error('默认预留Token必须大于等于1');
+      state.config.defaultReserveTokens = Math.floor(r);
+    }
 
     saveState();
     resetPollingTimer();
@@ -682,6 +889,8 @@ export function createQuotaGuard({
       config: { ...state.config },
       runtime: {
         ...state.runtime,
+        reservedTokens,
+        inFlightCount: activeReservations.size,
         keyStates: clonedKeyStates,
       },
     };
@@ -700,6 +909,9 @@ export function createQuotaGuard({
 
   return {
     checkBeforeRequest,
+    reserveBeforeRequest,
+    settleReservation,
+    releaseReservation,
     isKeyAllowed,
     recordUsage,
     checkUpstreamBalance,

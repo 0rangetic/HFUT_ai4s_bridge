@@ -108,6 +108,7 @@ async function run() {
 
   const TEST_AI4S_KEY = 'mock-upstream-secret-key';
   const TEST_BRIDGE_TOKEN = 'br-local-client-token';
+  const TEST_ADMIN_TOKEN = 'adm-mobile-test-token-123456';
 
   fs.writeFileSync(cookieFile, 'wengine_vpn_ticketwebvpn_hfut_edu_cn=initial_ticket_123\n', 'utf8');
   fs.writeFileSync(
@@ -117,6 +118,7 @@ async function run() {
       `BRIDGE_PORT=${bridgePort}`,
       'ADMIN_HOST=127.0.0.1',
       `ADMIN_PORT=${adminPort}`,
+      `ADMIN_TOKEN=${TEST_ADMIN_TOKEN}`,
       `UPSTREAM_BASE_URL=http://127.0.0.1:${upstreamPort}`,
       `AI4S_API_KEY=${TEST_AI4S_KEY}`,
       `BRIDGE_TOKEN=${TEST_BRIDGE_TOKEN}`,
@@ -219,16 +221,68 @@ async function run() {
     assert.equal(expiredJson.error.type, 'webvpn_session_expired');
     console.log('PASS 5: WebVPN 302 login redirect intercepted as 502');
 
-    // 6. Admin console HTML + hot cookie update
+    // 6. Admin console HTML + auth/CSRF protection + hot cookie update
     mockMode = 'normal';
     const adminHtmlRes = await fetch(`${adminUrl}/`);
     assert.equal(adminHtmlRes.status, 200);
     const adminHtml = await adminHtmlRes.text();
     assert.ok(adminHtml.includes('合工大 AI4S 手机保活桥'));
 
-    const updateRes = await fetch(`${adminUrl}/api/config`, {
+    const unauthStatus = await fetch(`${adminUrl}/api/status`);
+    assert.equal(unauthStatus.status, 401);
+
+    const unauthConfig = await fetch(`${adminUrl}/api/config`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ rawCookieOrCurl: 'hack_ticket', checkNow: false }),
+    });
+    assert.equal(unauthConfig.status, 401);
+
+    const crossPortStatus = await new Promise((resolve, reject) => {
+      const req = http.request(
+        `${adminUrl}/api/config`,
+        {
+          method: 'POST',
+          headers: {
+            Host: `127.0.0.1:${adminPort}`,
+            Origin: 'http://localhost:3000',
+            'Content-Type': 'application/json',
+            'X-Admin-Token': TEST_ADMIN_TOKEN,
+          },
+        },
+        (res) => {
+          res.resume();
+          res.on('end', () => resolve(res.statusCode));
+        }
+      );
+      req.on('error', reject);
+      req.end(JSON.stringify({ rawCookieOrCurl: 'hack_ticket' }));
+    });
+    assert.equal(crossPortStatus, 403);
+
+    const badContentType = await fetch(`${adminUrl}/api/config`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'text/plain',
+        'X-Admin-Token': TEST_ADMIN_TOKEN,
+      },
+      body: JSON.stringify({ rawCookieOrCurl: 'hack_ticket' }),
+    });
+    assert.equal(badContentType.status, 415);
+
+    const loginRes = await fetch(`${adminUrl}/?token=${TEST_ADMIN_TOKEN}`, { redirect: 'manual' });
+    assert.equal(loginRes.status, 302);
+    const setCookieHeader = loginRes.headers.get('set-cookie') || '';
+    assert.ok(setCookieHeader.includes('HttpOnly'));
+    assert.ok(setCookieHeader.includes('SameSite=Strict'));
+    const sessionCookie = setCookieHeader.split(';')[0];
+
+    const updateRes = await fetch(`${adminUrl}/api/config`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Cookie: sessionCookie,
+      },
       body: JSON.stringify({ rawCookieOrCurl: 'new_ticket_999', checkNow: false }),
     });
     assert.equal(updateRes.status, 200);
@@ -243,7 +297,7 @@ async function run() {
     });
     assert.equal(afterUpdateRes.status, 200);
     assert.equal(receivedRequests.at(-1).cookie, 'wengine_vpn_ticketwebvpn_hfut_edu_cn=new_ticket_999');
-    console.log('PASS 6: Admin HTML & hot cookie update');
+    console.log('PASS 6: Admin HTML, auth/CSRF hardening & hot cookie update');
 
     if (stderr) {
       throw new Error(`Unexpected stderr: ${stderr}`);

@@ -84,12 +84,12 @@ copy .env.example .env
 node bridge.mjs
 ```
 
-macOS / Linux使用`cp .env.example .env && npm start`；Windows也可直接双击`start.bat`。
+macOS / Linux解压后直接运行`./start.sh`（或`cp .env.example .env && npm start`）；Windows直接双击`start.bat`。零依赖无需`npm install`，首次启动若不存在`.env`会自动从`.env.example`创建。
 
 启动后会同时开启两个**仅绑定`127.0.0.1`回环地址**的端口：
 
 - **转发桥端口**：`http://127.0.0.1:18433`（可经Tailscale Serve映射到`https://your-node.tailxxxxx.ts.net:8443`）
-- **本地管理控制台**：`http://127.0.0.1:18434`（仅本机浏览器可访问）
+- **本地管理控制台**：`http://127.0.0.1:18434`（仅本机浏览器可访问；未配置`ADMIN_TOKEN`时自动生成随机Token并写入`0600`权限的`.admin_token`，直接打开终端输出的`Admin Login URL`即可免手动输入登录）
 
 ### 3.3最小配置
 
@@ -205,10 +205,12 @@ powershell -ExecutionPolicy Bypass -File .\scripts\uninstall-autostart.ps1
 
 ## 9.测速与自动化测试
 
-- **桌面端回归测试（13项）**：`npm test`（即`node test/verify.mjs`）
+- **一键运行全部桌面端测试**：`npm test`（依次执行以下 4 套测试）
+- **额度预留单元测试（5项）**：`node test/unit-quota.mjs`
+- **桌面端回归测试（14项，含11b临时Token校验）**：`node test/verify.mjs`
 - **多Key中转池测试（7项）**：`node test/verify-pool.mjs`
-- **额度保护与多人轮询熔断测试（8项）**：`node test/verify-quota.mjs`
-- **移动端回归测试**：`npm run test:mobile`（即`node mobile/verify-mobile.mjs`）
+- **额度保护与并发/断连熔断测试（12项）**：`node test/verify-quota.mjs`
+- **移动端回归测试（6项）**：`npm run test:mobile`（即`node mobile/verify-mobile.mjs`）
 - **全模型TPS测速**：`npm run bench`（即`node scripts/bench-tps.mjs`），或在控制台点击**一键测速全部4个模型**
 
 ### 4模型实测TPS（经WebVPN通道参考数据）
@@ -224,8 +226,8 @@ powershell -ExecutionPolicy Bypass -File .\scripts\uninstall-autostart.ps1
 
 ## 10.安全说明与免责声明
 
-- **严禁**将`BRIDGE_HOST`或`ADMIN_HOST`设为`0.0.0.0`或`::`。本地控制台无登录鉴权，安全性依赖回环绑定。
-- `.env`、`.webvpn_cookie`、`.pool.json`与`.quota.json`已在`.gitignore`中忽略，切勿提交到版本库或在录屏/截图中泄露。
+- **严禁**将`BRIDGE_HOST`或`ADMIN_HOST`设为`0.0.0.0`或`::`。管理控制台内置独立鉴权（支持`.env`中`ADMIN_TOKEN`或启动自动生成的`0600`权限`.admin_token`、`HttpOnly; SameSite=Strict`会话Cookie），并启用严格端口的`Host`/`Origin`、`Sec-Fetch-Site`与`Content-Type: application/json`跨端口CSRF防护。
+- `.env`、`.webvpn_cookie`、`.pool.json`、`.quota.json`与`.admin_token`已在`.gitignore`中忽略，切勿提交到版本库或在录屏/截图中泄露。
 - 本项目仅用于**个人自有校内账号**的接口访问便利化，不提供、不共享、不转售任何API Key或算力配额。请严格遵守所在学校的信息化管理规定，作者不对因不当使用导致的账号或数据风险承担责任。
 
 ## 11.目录结构
@@ -234,18 +236,20 @@ powershell -ExecutionPolicy Bypass -File .\scripts\uninstall-autostart.ps1
 .
 ├── bridge.mjs                     # 桌面端转发桥主程序
 ├── plugins/
-│   └── quota-guard.mjs            # 零依赖额度保护与自动熔断插件
+│   └── quota-guard.mjs            # 零依赖额度保护与并发预留熔断插件
 ├── public/                        # 本地Web管理控制台静态资源
 ├── mobile/                        # Termux移动端保活桥、启停脚本与测试
 ├── scripts/                       # TPS测速与Windows开机自启脚本
 ├── test/
-│   ├── verify.mjs                 # 桌面端自动化回归测试（13项）
+│   ├── unit-quota.mjs             # 额度预留与Token估算单元测试（5项）
+│   ├── verify.mjs                 # 桌面端自动化回归测试（14项）
 │   ├── verify-pool.mjs            # 多Key中转池测试（7项）
-│   └── verify-quota.mjs           # 额度保护与多人轮询熔断测试（8项）
+│   └── verify-quota.mjs           # 额度保护与并发/断连熔断测试（12项）
 ├── pal-custom-models.json         # PAL MCP自定义模型清单
 ├── clash-verge-hfut-direct.yaml   # Clash Verge直连规则参考
 ├── .env.example                   # 环境变量配置模板
-├── start.bat                      # Windows一键启动脚本
+├── start.bat                      # Windows一键启动脚本（开箱即用）
+├── start.sh                       # macOS/Linux一键启动脚本（开箱即用）
 ├── package.json                   # 元数据与常用npm脚本
 └── LICENSE                        # MIT开源协议
 ```

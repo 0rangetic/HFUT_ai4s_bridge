@@ -2,6 +2,38 @@ const $ = (id) => document.getElementById(id);
 let dirtyUpstreamUrl = false;
 let dirtyKeepalive = false;
 let dirtyQuotaForm = false;
+let eventSource = null;
+
+function showAuthOverlay(msg = '') {
+  if (eventSource) {
+    eventSource.close();
+    eventSource = null;
+  }
+  const overlay = $('adminAuthOverlay');
+  if (overlay) overlay.classList.remove('hidden');
+  const errEl = $('adminAuthError');
+  if (errEl) {
+    if (msg) {
+      errEl.textContent = msg;
+      errEl.classList.remove('hidden');
+    } else {
+      errEl.textContent = '';
+      errEl.classList.add('hidden');
+    }
+  }
+  const input = $('adminTokenInput');
+  if (input) input.focus();
+}
+
+function hideAuthOverlay() {
+  const overlay = $('adminAuthOverlay');
+  if (overlay) overlay.classList.add('hidden');
+  const errEl = $('adminAuthError');
+  if (errEl) {
+    errEl.textContent = '';
+    errEl.classList.add('hidden');
+  }
+}
 
 function showToast(msg) {
   const el = $('toast');
@@ -18,6 +50,9 @@ async function apiJson(url, options = {}) {
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
+    if (res.status === 401 && url !== '/api/auth/login') {
+      showAuthOverlay('管理员登录已失效，请重新输入管理 Token');
+    }
     throw new Error(data.error || data.detail || `HTTP ${res.status}`);
   }
   return data;
@@ -179,8 +214,12 @@ function renderQuota(quota) {
   }
 
   $('quotaDailyTokens').textContent = Number(rt.dailyTokens || 0).toLocaleString();
-  $('quotaDailyLimitHint').textContent =
+  const dailyBaseHint =
     cfg.maxDailyTokens > 0 ? `每日上限：${Number(cfg.maxDailyTokens).toLocaleString()}` : '每日上限：不限制';
+  $('quotaDailyLimitHint').textContent =
+    rt.reservedTokens > 0
+      ? `${dailyBaseHint} · 在途预留: ${Number(rt.reservedTokens).toLocaleString()}`
+      : dailyBaseHint;
 
   $('quotaTotalTokens').textContent = Number(rt.totalTokens || 0).toLocaleString();
   $('quotaTotalLimitHint').textContent =
@@ -852,7 +891,12 @@ function bindEvents() {
 }
 
 function connectEvents() {
+  if (eventSource) {
+    eventSource.close();
+    eventSource = null;
+  }
   const es = new EventSource('/api/events');
+  eventSource = es;
   es.addEventListener('status', (e) => {
     try {
       renderStatus(JSON.parse(e.data));
@@ -867,8 +911,66 @@ function connectEvents() {
       // ignore
     }
   });
+  es.onerror = async () => {
+    try {
+      const r = await fetch('/api/auth/check');
+      const j = await r.json().catch(() => ({}));
+      if (!j.authenticated) {
+        showAuthOverlay('管理员登录已失效，请重新输入管理 Token');
+      }
+    } catch {
+      // ignore transient network error
+    }
+  };
+}
+
+function bindAuthForm() {
+  const form = $('adminAuthForm');
+  if (!form) return;
+  form.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const token = $('adminTokenInput').value.trim();
+    if (!token) return;
+    try {
+      await apiJson('/api/auth/login', {
+        method: 'POST',
+        body: JSON.stringify({ token }),
+      });
+      $('adminTokenInput').value = '';
+      hideAuthOverlay();
+      await refreshAll();
+      connectEvents();
+      showToast('验证成功，已进入控制台');
+    } catch (err) {
+      showAuthOverlay(err.message || '管理 Token 无效');
+    }
+  });
+}
+
+async function bootstrap() {
+  const params = new URLSearchParams(window.location.search);
+  const authError = params.get('auth_error') === '1';
+  if (authError) {
+    params.delete('auth_error');
+    const qs = params.toString();
+    window.history.replaceState({}, '', `${window.location.pathname}${qs ? `?${qs}` : ''}`);
+  }
+
+  try {
+    const res = await fetch('/api/auth/check');
+    const data = await res.json().catch(() => ({}));
+    if (data.authenticated) {
+      hideAuthOverlay();
+      await refreshAll();
+      connectEvents();
+      return;
+    }
+  } catch {
+    // fall through to show auth overlay
+  }
+  showAuthOverlay(authError ? '登录链接中的管理 Token 无效，请重新输入' : '');
 }
 
 bindEvents();
-refreshAll();
-connectEvents();
+bindAuthForm();
+bootstrap();

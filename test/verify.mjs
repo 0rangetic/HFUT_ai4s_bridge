@@ -15,6 +15,7 @@ const MOCK_PORT = 28435;
 
 const TEST_AI4S_KEY = 'mock-upstream-secret-999999';
 const TEST_BRIDGE_TOKEN = 'ai4s_mock_bridge_token_888888';
+const TEST_ADMIN_TOKEN = 'adm_mock_admin_token_777777';
 const INITIAL_COOKIE = 'wengine_vpn_ticketwebvpn_hfut_edu_cn=ticket_alpha_111';
 const UPDATED_COOKIE = 'wengine_vpn_ticketwebvpn_hfut_edu_cn=ticket_beta_222';
 const SECRET_PROMPT = 'SUPER_SECRET_USER_PROMPT_XYZ';
@@ -32,6 +33,7 @@ fs.writeFileSync(
     `BRIDGE_PORT=${BRIDGE_PORT}`,
     'ADMIN_HOST=127.0.0.1',
     `ADMIN_PORT=${ADMIN_PORT}`,
+    `ADMIN_TOKEN=${TEST_ADMIN_TOKEN}`,
     `UPSTREAM_BASE_URL=http://127.0.0.1:${MOCK_PORT}`,
     `AI4S_API_KEY=${TEST_AI4S_KEY}`,
     `BRIDGE_TOKEN=${TEST_BRIDGE_TOKEN}`,
@@ -502,23 +504,172 @@ async function main() {
   assert.ok(abortedCount > prevAborts, 'Expected upstream request to abort when client disconnected');
   console.log('[PASS] 10. Client disconnect aborted upstream stream promptly');
 
-  // 11. Admin port security & APIs (Host check, status masking, cURL parser, acceptance, stream, benchmark)
-  const evilHost = await httpCall({
+  // 11. Admin port security & APIs (Auth gate, Host/Origin/Sec-Fetch-Site/Content-Type, Cookie login, status masking, cURL parser, benchmark, traversal)
+  for (const [m, p, body] of [
+    ['GET', '/api/status', null],
+    ['GET', '/api/logs', null],
+    ['GET', '/api/events', null],
+    ['POST', '/api/config', JSON.stringify({ keepaliveMinutes: 5 })],
+    ['POST', '/api/generate-token', JSON.stringify({ save: false })],
+    ['POST', '/api/pool/clients', JSON.stringify({ name: 'Eve' })],
+  ]) {
+    const r = await httpCall({
+      port: ADMIN_PORT,
+      method: m,
+      path: p,
+      headers: {
+        Host: `127.0.0.1:${ADMIN_PORT}`,
+        ...(m === 'POST' ? { 'Content-Type': 'application/json' } : {}),
+      },
+      body,
+    });
+    assert.equal(r.status, 401, `Expected 401 for unauth ${m} ${p}, got ${r.status}`);
+  }
+
+  for (const badHost of ['evil.com', '127.0.0.1:9999']) {
+    const r = await httpCall({
+      port: ADMIN_PORT,
+      path: '/api/status',
+      headers: { Host: badHost, 'X-Admin-Token': TEST_ADMIN_TOKEN },
+    });
+    assert.equal(r.status, 403, `Expected 403 for Host ${badHost}, got ${r.status}`);
+  }
+
+  const ipv6HostRes = await httpCall({
     port: ADMIN_PORT,
     path: '/api/status',
-    headers: { Host: 'evil.com' },
+    headers: { Host: `[::1]:${ADMIN_PORT}`, 'X-Admin-Token': TEST_ADMIN_TOKEN },
   });
-  assert.equal(evilHost.status, 403);
+  assert.equal(ipv6HostRes.status, 200, `Expected 200 for IPv6 loopback Host, got ${ipv6HostRes.status}`);
 
+  for (const badOrigin of ['http://localhost:3000', 'null']) {
+    const r = await httpCall({
+      port: ADMIN_PORT,
+      method: 'POST',
+      path: '/api/config',
+      headers: {
+        Host: `127.0.0.1:${ADMIN_PORT}`,
+        Origin: badOrigin,
+        'Content-Type': 'application/json',
+        'X-Admin-Token': TEST_ADMIN_TOKEN,
+      },
+      body: JSON.stringify({ keepaliveMinutes: 5 }),
+    });
+    assert.equal(r.status, 403, `Expected 403 for Origin ${badOrigin}, got ${r.status}`);
+  }
+
+  for (const badFetchSite of ['cross-site', 'same-site']) {
+    const r = await httpCall({
+      port: ADMIN_PORT,
+      method: 'POST',
+      path: '/api/config',
+      headers: {
+        Host: `127.0.0.1:${ADMIN_PORT}`,
+        'Sec-Fetch-Site': badFetchSite,
+        'Content-Type': 'application/json',
+        'X-Admin-Token': TEST_ADMIN_TOKEN,
+      },
+      body: JSON.stringify({ keepaliveMinutes: 5 }),
+    });
+    assert.equal(r.status, 403, `Expected 403 for Sec-Fetch-Site ${badFetchSite}, got ${r.status}`);
+  }
+
+  const badCt = await httpCall({
+    port: ADMIN_PORT,
+    method: 'POST',
+    path: '/api/config',
+    headers: {
+      Host: `127.0.0.1:${ADMIN_PORT}`,
+      'Content-Type': 'text/plain',
+      'X-Admin-Token': TEST_ADMIN_TOKEN,
+    },
+    body: JSON.stringify({ keepaliveMinutes: 5 }),
+  });
+  assert.equal(badCt.status, 415);
+
+  // One-click /?token= login -> 302 with HttpOnly SameSite=Strict cookie
+  const redirectLogin = await httpCall({
+    port: ADMIN_PORT,
+    path: `/?token=${TEST_ADMIN_TOKEN}`,
+    headers: { Host: `127.0.0.1:${ADMIN_PORT}` },
+  });
+  assert.equal(redirectLogin.status, 302);
+  assert.equal(redirectLogin.headers.location, '/');
+  const setCookies = redirectLogin.headers['set-cookie'] || [];
+  const sessionSetCookie = Array.isArray(setCookies) ? setCookies[0] : setCookies;
+  assert.ok(sessionSetCookie && sessionSetCookie.includes('HttpOnly'));
+  assert.ok(sessionSetCookie.includes('SameSite=Strict'));
+  const sessionCookie = sessionSetCookie.split(';')[0];
+
+  // Cookie authenticates /api/status and /api/events
   const adminStatus = await httpCall({
     port: ADMIN_PORT,
     path: '/api/status',
-    headers: { Host: `127.0.0.1:${ADMIN_PORT}` },
+    headers: { Host: `127.0.0.1:${ADMIN_PORT}`, Cookie: sessionCookie },
   });
   assert.equal(adminStatus.status, 200);
   assert.ok(!adminStatus.text.includes(TEST_AI4S_KEY));
   assert.ok(!adminStatus.text.includes(TEST_BRIDGE_TOKEN));
+  assert.ok(!adminStatus.text.includes(TEST_ADMIN_TOKEN));
   assert.ok(!adminStatus.text.includes(UPDATED_COOKIE));
+
+  const sseStatusCode = await new Promise((resolve, reject) => {
+    const req = http.request(
+      `http://127.0.0.1:${ADMIN_PORT}/api/events`,
+      { headers: { Host: `127.0.0.1:${ADMIN_PORT}`, Cookie: sessionCookie } },
+      (res) => {
+        const code = res.statusCode;
+        res.destroy();
+        resolve(code);
+      }
+    );
+    req.on('error', reject);
+    req.end();
+  });
+  assert.equal(sseStatusCode, 200);
+
+  // /api/auth/login bad vs valid
+  const badLogin = await httpCall({
+    port: ADMIN_PORT,
+    method: 'POST',
+    path: '/api/auth/login',
+    headers: { Host: `127.0.0.1:${ADMIN_PORT}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ token: 'wrong-admin-token' }),
+  });
+  assert.equal(badLogin.status, 401);
+
+  const goodLogin = await httpCall({
+    port: ADMIN_PORT,
+    method: 'POST',
+    path: '/api/auth/login',
+    headers: { Host: `127.0.0.1:${ADMIN_PORT}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ token: TEST_ADMIN_TOKEN }),
+  });
+  assert.equal(goodLogin.status, 200);
+
+  // POST /api/config preserves configured ADMIN_TOKEN in .env
+  const saveCfg = await httpCall({
+    port: ADMIN_PORT,
+    method: 'POST',
+    path: '/api/config',
+    headers: {
+      Host: `127.0.0.1:${ADMIN_PORT}`,
+      'Content-Type': 'application/json',
+      'X-Admin-Token': TEST_ADMIN_TOKEN,
+    },
+    body: JSON.stringify({ keepaliveMinutes: 0 }),
+  });
+  assert.equal(saveCfg.status, 200);
+  const envAfterSave = fs.readFileSync(tmpEnv, 'utf8');
+  assert.ok(envAfterSave.includes(`ADMIN_TOKEN=${TEST_ADMIN_TOKEN}`), 'ADMIN_TOKEN must be preserved in .env');
+
+  // Path traversal rejected
+  const traversal = await httpCall({
+    port: ADMIN_PORT,
+    path: '/../package.json',
+    headers: { Host: `127.0.0.1:${ADMIN_PORT}` },
+  });
+  assert.ok(traversal.status === 403 || traversal.status === 404, `Expected 403/404 for traversal, got ${traversal.status}`);
 
   const curlSample = `curl 'https://webvpn.hfut.edu.cn/http/77726476706e69737468656265737421a1a2a3/v1/chat/completions' -H 'cookie: wengine_vpn_ticketwebvpn_hfut_edu_cn=parsed_ticket_777'`;
   const parsedCurl = await httpCall({
@@ -528,6 +679,7 @@ async function main() {
     headers: {
       Host: `127.0.0.1:${ADMIN_PORT}`,
       'Content-Type': 'application/json',
+      'X-Admin-Token': TEST_ADMIN_TOKEN,
     },
     body: JSON.stringify({ curl: curlSample }),
   });
@@ -543,6 +695,7 @@ async function main() {
     headers: {
       Host: `127.0.0.1:${ADMIN_PORT}`,
       'Content-Type': 'application/json',
+      'X-Admin-Token': TEST_ADMIN_TOKEN,
     },
     body: JSON.stringify({ model: 'Qwen3.8-Flash' }),
   });
@@ -552,7 +705,64 @@ async function main() {
   assert.equal(benchJson.completionTokens, 25);
   assert.equal(benchJson.tokensEstimated, false);
   assert.ok(benchJson.genTps > 0 && benchJson.overallTps > 0);
-  console.log('[PASS] 11. Admin security, masking, cURL parser, and TPS benchmark API verified');
+  console.log('[PASS] 11. Admin security (auth/CSRF/Content-Type/cookie/traversal), masking, cURL parser, and TPS benchmark API verified');
+
+  // 11b. Ephemeral admin token mode (no ADMIN_TOKEN configured)
+  const ephDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hfut-eph-admin-'));
+  const ephEnv = path.join(ephDir, '.env');
+  const ephTokenFile = path.join(ephDir, '.admin_token');
+  fs.writeFileSync(
+    ephEnv,
+    [
+      'BRIDGE_HOST=127.0.0.1',
+      `BRIDGE_PORT=${BRIDGE_PORT + 20}`,
+      'ADMIN_HOST=127.0.0.1',
+      `ADMIN_PORT=${ADMIN_PORT + 20}`,
+      `UPSTREAM_BASE_URL=http://127.0.0.1:${MOCK_PORT}`,
+      'WEBVPN_KEEPALIVE_MINUTES=0',
+      '',
+    ].join('\n'),
+    'utf8'
+  );
+  let ephOut = '';
+  const ephProc = spawn(process.execPath, [path.join(rootDir, 'bridge.mjs')], {
+    cwd: rootDir,
+    env: { ...process.env, ENV_FILE: ephEnv, ADMIN_TOKEN_FILE: ephTokenFile },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  ephProc.stdout.on('data', (d) => {
+    ephOut += d.toString('utf8');
+  });
+  try {
+    for (let i = 0; i < 40; i += 1) {
+      try {
+        const r = await httpCall({ port: BRIDGE_PORT + 20, path: '/health' });
+        if (r.status === 200) break;
+      } catch {
+        // retry
+      }
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    assert.ok(fs.existsSync(ephTokenFile), 'Expected ephemeral .admin_token file');
+    if (process.platform !== 'win32') {
+      assert.equal(fs.statSync(ephTokenFile).mode & 0o777, 0o600);
+    }
+    const ephTok = fs.readFileSync(ephTokenFile, 'utf8').trim();
+    assert.ok(ephTok.startsWith('adm_'));
+    assert.ok(ephOut.includes(`Admin Login URL: http://127.0.0.1:${ADMIN_PORT + 20}/?token=${ephTok}`));
+
+    const ephStatus = await httpCall({
+      port: ADMIN_PORT + 20,
+      path: '/api/status',
+      headers: { Host: `127.0.0.1:${ADMIN_PORT + 20}`, 'X-Admin-Token': ephTok },
+    });
+    assert.equal(ephStatus.status, 200);
+    console.log('[PASS] 11b. Ephemeral admin token generation (0600), login URL & auth verified');
+  } finally {
+    ephProc.kill('SIGTERM');
+    await new Promise((r) => ephProc.once('exit', r));
+    fs.rmSync(ephDir, { recursive: true, force: true });
+  }
 
   // 12. Upstream unreachable -> 502 without crashing
   await new Promise((resolve) => mockServer.close(resolve));
@@ -575,12 +785,13 @@ async function main() {
   const adminLogs = await httpCall({
     port: ADMIN_PORT,
     path: '/api/logs',
-    headers: { Host: `127.0.0.1:${ADMIN_PORT}` },
+    headers: { Host: `127.0.0.1:${ADMIN_PORT}`, 'X-Admin-Token': TEST_ADMIN_TOKEN },
   });
   const combinedLogs = capturedStdout + '\n' + adminLogs.text;
   for (const forbidden of [
     TEST_AI4S_KEY,
     TEST_BRIDGE_TOKEN,
+    TEST_ADMIN_TOKEN,
     INITIAL_COOKIE,
     UPDATED_COOKIE,
     SECRET_PROMPT,

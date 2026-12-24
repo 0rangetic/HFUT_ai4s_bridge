@@ -15,6 +15,7 @@ const MOCK_PORT = 29435;
 
 const LEGACY_KEY = 'sk-legacy-key-000000';
 const LEGACY_TOKEN = 'ai4s-legacy-token-000000';
+const ADMIN_TOKEN = 'adm-pool-test-token-123456';
 const KEY_A = 'sk-pool-key-aaaa1111';
 const KEY_B = 'sk-pool-key-bbbb2222';
 
@@ -31,6 +32,7 @@ fs.writeFileSync(
     `BRIDGE_PORT=${BRIDGE_PORT}`,
     'ADMIN_HOST=127.0.0.1',
     `ADMIN_PORT=${ADMIN_PORT}`,
+    `ADMIN_TOKEN=${ADMIN_TOKEN}`,
     `UPSTREAM_BASE_URL=http://127.0.0.1:${MOCK_PORT}`,
     `AI4S_API_KEY=${LEGACY_KEY}`,
     `BRIDGE_TOKEN=${LEGACY_TOKEN}`,
@@ -72,9 +74,13 @@ const mockServer = http.createServer((req, res) => {
 });
 
 function httpReq({ port, method = 'GET', path: reqPath, headers = {}, body = null }) {
+  const reqHeaders = { ...headers };
+  if (port === ADMIN_PORT && !('X-Admin-Token' in reqHeaders) && !('x-admin-token' in reqHeaders)) {
+    reqHeaders['X-Admin-Token'] = ADMIN_TOKEN;
+  }
   return new Promise((resolve, reject) => {
     const req = http.request(
-      { hostname: '127.0.0.1', port, method, path: reqPath, headers, timeout: 10000 },
+      { hostname: '127.0.0.1', port, method, path: reqPath, headers: reqHeaders, timeout: 10000 },
       (res) => {
         const chunks = [];
         res.on('data', (c) => chunks.push(c));
