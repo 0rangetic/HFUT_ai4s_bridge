@@ -2,7 +2,7 @@
 
 > 运行在本机的轻量级API中转服务与Web管理控制台：将仅限校园网/WebVPN访问的合工大AI4S平台大模型接口，包装为OpenAI/Anthropic/Responses兼容端点，并通过Tailscale加密隧道提供给云端客户端与第三方AI客户端调用。
 
-支持**WebVPN长挂会话**与**校内直连**双模式，内置**SSE流式透传**、**`/v1/responses`断帧修复**、**Cookie免重启热更新**、**多Key中转池与独立成员Token**、**额度保护与自动熔断插件**、**本地Web控制台**与**Termux移动端保活桥**。
+支持**WebVPN长挂会话**与**校内直连**双模式，内置**SSE流式透传**、**`/v1/responses`断帧修复**、**Cookie免重启热更新**、**多Key中转池与多设备独立Token**、**额度保护与自动熔断插件**、**本地Web控制台**与**Termux移动端保活桥**。
 
 ---
 
@@ -61,8 +61,8 @@ flowchart LR
 - **WebVPN长挂与Cookie热更新**：支持`/http/<映射串>`形式的WebVPN地址；控制台支持粘贴浏览器`Copy as cURL`一键解析并热更新Cookie，免重启秒生效；内置定时保活心跳（默认每10分钟检测一次），过期即拦截并返回`502`。
 - **SSE流式透传与`/v1/responses`断帧修复**：SSE响应逐块透传、客户端断连即中止上游请求；针对WebVPN截断`/v1/responses`末尾`response.completed`帧的问题实时补齐，保障Codex CLI等客户端零重连稳定运行。
 - **零依赖开箱即用**：基于Node.js 18+原生API实现，无需`npm install`。
-- **多Key中转池与独立成员Token**：支持将多个AI4S API Key加入中转池，按轮询均摊（`round_robin`）或顺序消耗（`failover`）调度；遇到`429`/`402`/`401`/`403`/`5xx`自动冷却/标记失效并无缝切换下一个可用Key（池为空时自动回退`.env`单Key）；支持为不同成员分配独立`Bearer Token`并统计各自请求量。
-- **额度保护与自动熔断插件（Quota Guard）**：内置可插拔模块`plugins/quota-guard.mjs`，支持轮询/手动查询上游剩余额度接口（自动识别常见余额字段或自定义JSON路径）+本地每日/累计Token上限兜底；支持多人轮询池按Key独立熔断并自动跳过，全部可用Key触达阈值后直接返回`429`阻断上游请求（可选仅熔断API转发或自动退出进程），防止产生意外费用。
+- **多Key中转池与多设备独立Token**：支持将多个AI4S API Key加入中转池，按轮询均摊（`round_robin`）或顺序消耗（`failover`）调度；遇到`429`/`402`/`401`/`403`/`5xx`自动冷却/标记失效并无缝切换下一个可用Key（池为空时自动回退`.env`单Key）；支持为自己的不同设备分配独立`Bearer Token`并统计各自请求量。
+- **额度保护与自动熔断插件（Quota Guard）**：内置可插拔模块`plugins/quota-guard.mjs`，支持轮询/手动查询上游剩余额度接口（自动识别常见余额字段或自定义JSON路径）+本地每日/累计Token上限兜底；支持多Key轮询池按Key独立熔断并自动跳过，全部可用Key触达阈值后直接返回`429`阻断上游请求（可选仅熔断API转发或自动退出进程），防止产生意外费用。
 - **双端支持**：除桌面端`bridge.mjs`外，还提供`mobile/hfut-mobile-bridge.mjs`适配Android Termux移动端保活场景。
 
 ---
@@ -78,8 +78,8 @@ flowchart LR
 ### 3.2克隆与启动
 
 ```powershell
-git clone https://github.com/<your-account>/<your-repo>.git
-cd <your-repo>
+git clone https://github.com/0rangetic/HFUT_ai4s_bridge.git
+cd HFUT_ai4s_bridge
 copy .env.example .env
 node bridge.mjs
 ```
@@ -120,7 +120,7 @@ UPSTREAM_BASE_URL=http://172.31.243.207
 打开本地控制台`http://127.0.0.1:18434`，可免重启热配置以下两项能力：
 
 - **中转池管理（持久化至`.pool.json`）**：支持添加多个上游API Key（`round_robin`轮询或`failover`顺序消耗），并可为不同调用方生成独立`BRIDGE_TOKEN`，各自统计成功/失败次数。
-- **额度保护与自动熔断（持久化至`.quota.json`，支持`QUOTA_FILE`覆盖）**：开启后可填写上游剩余额度查询接口（完整URL或相对路径如`/api/user/balance`）、最低剩余额度阈值、轮询间隔以及每日/累计Token上限；支持单Key与多人轮询池独立熔断，控制台可随时一键查询余额、手动熔断、解除熔断或重置本地统计。
+- **额度保护与自动熔断（持久化至`.quota.json`，支持`QUOTA_FILE`覆盖）**：开启后可填写上游剩余额度查询接口（完整URL或相对路径如`/api/user/balance`）、最低剩余额度阈值、轮询间隔以及每日/累计Token上限；支持单Key与多Key轮询池独立熔断，控制台可随时一键查询余额、手动熔断、解除熔断或重置本地统计。
 
 ---
 
@@ -161,8 +161,8 @@ tailscale serve --bg --https=8443 http://127.0.0.1:18433
 
 ```bash
 pkg update && pkg install nodejs-lts git
-git clone https://github.com/<your-account>/<your-repo>.git
-cd <your-repo>
+git clone https://github.com/0rangetic/HFUT_ai4s_bridge.git
+cd HFUT_ai4s_bridge
 cp .env.example .env
 termux-wake-lock
 sh mobile/start-mobile-bridge.sh
