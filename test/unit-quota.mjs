@@ -2,7 +2,12 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { createQuotaGuard, estimateRequestTokens, estimateTextTokens } from '../plugins/quota-guard.mjs';
+import {
+  createQuotaGuard,
+  estimateRequestTokens,
+  estimateTextTokens,
+  extractBalanceFromJson,
+} from '../plugins/quota-guard.mjs';
 
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hfut-unit-quota-'));
 
@@ -150,7 +155,38 @@ try {
     console.log('[PASS] 5. Disabled quota guard bypasses reservation');
   }
 
-  console.log('ALL QUOTA UNIT TESTS PASSED (5/5)');
+  // 6. extractBalanceFromJson handles HFUT AI4S /v2/billing/me (0 cash balance + daily_token_limit/used)
+  {
+    const a = extractBalanceFromJson({
+      unlimited: false,
+      balance: '0E-8',
+      daily_token_limit: 100000000,
+      daily_token_used: 2662712,
+      monthly_token_limit: null,
+      monthly_token_used: 8299575,
+    });
+    assert.deepEqual(a, {
+      ok: true,
+      value: 97337288,
+      path: 'daily_token_limit - daily_token_used',
+    });
+
+    const b = extractBalanceFromJson({
+      balance: 25.5,
+      daily_token_limit: 100000000,
+      daily_token_used: 2662712,
+    });
+    assert.deepEqual(b, { ok: true, value: 25.5, path: 'balance' });
+
+    const c = extractBalanceFromJson(
+      { balance: '0E-8', daily_token_limit: 100000000, daily_token_used: 2662712 },
+      'balance'
+    );
+    assert.deepEqual(c, { ok: true, value: 0, path: 'balance' });
+    console.log('[PASS] 6. extractBalanceFromJson HFUT AI4S token quota fallback');
+  }
+
+  console.log('ALL QUOTA UNIT TESTS PASSED (6/6)');
 } finally {
   fs.rmSync(tmpDir, { recursive: true, force: true });
 }

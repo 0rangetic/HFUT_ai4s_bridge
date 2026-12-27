@@ -79,6 +79,30 @@ export function extractBalanceFromJson(payload, customPath = '') {
     return { ok: false, error: `字段路径 "${trimmedPath}" 未找到有效数值` };
   }
 
+  const dailyLimit = toFiniteNumber(getByDotPath(payload, 'daily_token_limit'));
+  const dailyUsed = toFiniteNumber(getByDotPath(payload, 'daily_token_used'));
+  const monthlyLimit = toFiniteNumber(getByDotPath(payload, 'monthly_token_limit'));
+  const monthlyUsed = toFiniteNumber(getByDotPath(payload, 'monthly_token_used'));
+  const cashBal = toFiniteNumber(getByDotPath(payload, 'balance'));
+
+  // HFUT AI4S /v2/billing/me returns cash balance "0E-8" while real quota is daily/monthly token limit - used
+  if (cashBal === null || cashBal <= 0) {
+    if (dailyLimit !== null && dailyLimit > 0 && dailyUsed !== null && dailyUsed >= 0) {
+      return {
+        ok: true,
+        value: Math.max(0, dailyLimit - dailyUsed),
+        path: 'daily_token_limit - daily_token_used',
+      };
+    }
+    if (monthlyLimit !== null && monthlyLimit > 0 && monthlyUsed !== null && monthlyUsed >= 0) {
+      return {
+        ok: true,
+        value: Math.max(0, monthlyLimit - monthlyUsed),
+        path: 'monthly_token_limit - monthly_token_used',
+      };
+    }
+  }
+
   for (const candidate of DEFAULT_BALANCE_CANDIDATES) {
     const val = getByDotPath(payload, candidate);
     const num = toFiniteNumber(val);
@@ -618,11 +642,13 @@ export function createQuotaGuard({
         timeout: 15000,
       });
 
+      let cookieScoped = false;
       if (
         res.status === 403 &&
         cookie &&
         /api key|management/i.test(res.text || '')
       ) {
+        cookieScoped = true;
         const cookieOnlyHeaders = { ...headers };
         delete cookieOnlyHeaders.Authorization;
         res = await requestRaw({
@@ -688,7 +714,14 @@ export function createQuotaGuard({
         ks.trippedAt = '';
       }
 
-      return { ok: true, keyId: keyObj.id, name: keyObj.name, balance: extracted.value, path: extracted.path };
+      return {
+        ok: true,
+        keyId: keyObj.id,
+        name: keyObj.name,
+        balance: extracted.value,
+        path: extracted.path,
+        cookieScoped,
+      };
     } catch (err) {
       ks.lastCheckedAt = formatTimestamp();
       ks.lastCheckError = err.message;
@@ -732,8 +765,48 @@ export function createQuotaGuard({
 
       const cookie = typeof getCookie === 'function' ? getCookie() : '';
       const results = [];
-      for (const t of targets) {
-        results.push(await checkSingleKeyBalance(targetUrl, t, cookie));
+      const first = await checkSingleKeyBalance(targetUrl, targets[0], cookie);
+      results.push(first);
+
+      const isCookieScoped = Boolean(first.ok && first.cookieScoped);
+      if (isCookieScoped) {
+        const nowTs = state.runtime.keyStates[targets[0].id]?.lastCheckedAt || formatTimestamp();
+        const threshold = state.config.minRemainingBalance;
+        for (let i = 1; i < targets.length; i += 1) {
+          const t = targets[i];
+          const ks = ensureKeyState(t.id, t.name);
+          ks.lastBalance = first.balance;
+          ks.lastBalancePath = first.path;
+          ks.lastCheckedAt = nowTs;
+          ks.lastCheckError = '';
+          if (
+            state.config.enabled &&
+            threshold !== null &&
+            Number.isFinite(threshold) &&
+            threshold >= 0 &&
+            first.balance <= threshold
+          ) {
+            ks.tripped = true;
+            ks.tripReason = `剩余额度 (${first.balance}) <= 阈值 (${threshold})`;
+            if (!ks.trippedAt) ks.trippedAt = formatTimestamp();
+          } else if (ks.tripped && ks.tripReason.startsWith('剩余额度')) {
+            ks.tripped = false;
+            ks.tripReason = '';
+            ks.trippedAt = '';
+          }
+          results.push({
+            ok: true,
+            keyId: t.id,
+            name: t.name,
+            balance: first.balance,
+            path: first.path,
+            cookieScoped: true,
+          });
+        }
+      } else {
+        for (let i = 1; i < targets.length; i += 1) {
+          results.push(await checkSingleKeyBalance(targetUrl, targets[i], cookie));
+        }
       }
 
       state.runtime.lastCheckedAt = formatTimestamp();
@@ -741,7 +814,9 @@ export function createQuotaGuard({
       const errResults = results.filter((r) => !r.ok);
 
       if (okResults.length > 0) {
-        const totalBal = okResults.reduce((sum, r) => sum + r.balance, 0);
+        const totalBal = isCookieScoped
+          ? first.balance
+          : okResults.reduce((sum, r) => sum + r.balance, 0);
         state.runtime.lastBalance = Number(totalBal.toFixed(6));
         state.runtime.lastBalancePath = okResults[0].path;
       }

@@ -362,6 +362,7 @@
             <div class="field">
               <label for="quotaBalanceUrl" class="field-label">剩余额度查询接口（支持完整URL或相对路径，如 /v1/dashboard/billing/subscription）</label>
               <input id="quotaBalanceUrl" type="text" placeholder="留空则仅按本地Token上限熔断" />
+              <div class="field-hint">注：合工大AI4S的<code>/v2/billing/me</code>基于当前本机网页登录态查询，仅反映当前登录账号的剩余额度（不按API Key区分账号）；同账号多Key仅查询一次、不重复累加。</div>
             </div>
             <div class="field-row-2">
               <div class="field">
