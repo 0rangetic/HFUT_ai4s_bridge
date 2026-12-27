@@ -245,6 +245,7 @@ async function main() {
       ...process.env,
       ENV_FILE: tmpEnv,
       COOKIE_FILE: tmpCookie,
+      NO_OPEN_BROWSER: '1',
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -761,7 +762,7 @@ async function main() {
   let ephOut = '';
   const ephProc = spawn(process.execPath, [path.join(rootDir, 'bridge.mjs')], {
     cwd: rootDir,
-    env: { ...process.env, ENV_FILE: ephEnv, ADMIN_TOKEN_FILE: ephTokenFile },
+    env: { ...process.env, ENV_FILE: ephEnv, ADMIN_TOKEN_FILE: ephTokenFile, NO_OPEN_BROWSER: '1' },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   ephProc.stdout.on('data', (d) => {

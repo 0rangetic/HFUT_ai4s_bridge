@@ -182,7 +182,7 @@ try {
 
   bridgeProc = spawn(process.execPath, ['bridge.mjs'], {
     cwd: rootDir,
-    env: { ...process.env, ENV_FILE: tmpEnv, POOL_FILE: tmpPool, QUOTA_FILE: tmpQuota },
+    env: { ...process.env, ENV_FILE: tmpEnv, POOL_FILE: tmpPool, QUOTA_FILE: tmpQuota, NO_OPEN_BROWSER: '1' },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
 

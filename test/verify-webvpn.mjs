@@ -24,6 +24,7 @@ const GUEST_TICKET = 'ticket_guest_unauth_ddd';
 const LOGIN_VALID_TICKET = 'ticket_login_valid_eee';
 const SAME_TICKET = 'ticket_same_value_activated_fff';
 const HEADLESS_TICKET = 'ticket_headless_activated_ggg';
+const AI4S_SSO_SESSION = 'ai4s_sso_session_secret_hhh';
 const TEST_CAS_USER = '2026000001';
 const TEST_CAS_PASS = 'SuperSecretCasPass!9876';
 const CHANNEL_PREFIX = '/http/77726476706e697374686562657374';
@@ -62,6 +63,7 @@ const activatedFile = ${JSON.stringify(mockActivatedFile)};
 const guestTicket = ${JSON.stringify(GUEST_TICKET)};
 const sameTicket = ${JSON.stringify(SAME_TICKET)};
 const headlessTicket = ${JSON.stringify(HEADLESS_TICKET)};
+const ai4sSsoSession = ${JSON.stringify(AI4S_SSO_SESSION)};
 
 function readState() {
   try { return JSON.parse(fs.readFileSync(stateFile, 'utf8')); } catch { return { mode: 'same_ticket_activate', polls: 0 }; }
@@ -160,13 +162,27 @@ server.on('upgrade', (req, socket) => {
             writeActivated(act);
           }
           cookies = [{ name: 'wengine_vpn_ticketwebvpn_hfut_edu_cn', value: sameTicket, domain: '127.0.0.1', expires: -1 }];
+          if (st.ssoDone) {
+            cookies.push({ name: 'session', value: ai4sSsoSession, domain: '127.0.0.1', expires: -1 });
+          }
         } else if (st.mode === 'headless_captcha') {
           cookies = [{ name: 'wengine_vpn_ticketwebvpn_hfut_edu_cn', value: headlessTicket, domain: '127.0.0.1', expires: -1 }];
+          if (st.ssoDone) {
+            cookies.push({ name: 'session', value: ai4sSsoSession, domain: '127.0.0.1', expires: -1 });
+          }
         } else if (st.mode === 'hang_guest') {
           cookies = [{ name: 'wengine_vpn_ticketwebvpn_hfut_edu_cn', value: guestTicket, domain: '127.0.0.1', expires: -1 }];
         }
         writeState(st);
         socket.write(encodeFrame(JSON.stringify({ id: msg.id, result: { cookies } })));
+      } else if (msg.method === 'Page.navigate') {
+        const navUrl = String(msg.params?.url || '');
+        if (navUrl.includes('/auth/cas/login')) {
+          const st = readState();
+          st.ssoDone = true;
+          writeState(st);
+        }
+        socket.write(encodeFrame(JSON.stringify({ id: msg.id, result: { frameId: 'mock' } })));
       } else if (msg.method === 'Runtime.evaluate') {
         const expr = String(msg.params?.expression || '');
         const st = readState();
@@ -276,6 +292,11 @@ const mockServer = http.createServer((req, res) => {
       channelModelsHits += 1;
       res.writeHead(401, { 'Content-Type': 'application/json' });
       return res.end(JSON.stringify({ error: 'api key required' }));
+    }
+
+    if (url.pathname === `${CHANNEL_PREFIX}/api/user/quota` && req.method === 'GET') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify({ user_id: 478, quotas: [], total_cost: 0, updated_at: null, enforced: false }));
     }
 
     if (url.pathname === `${CHANNEL_PREFIX}/v1/chat/completions` && req.method === 'POST') {
@@ -430,7 +451,11 @@ try {
   }
   assert.ok(finalLoginStatus, `Expected login to finish, last status=${JSON.stringify(lastPolledSt?.login)} browser=${fs.readFileSync(mockBrowserStateFile, 'utf8')}`);
   assert.equal(finalLoginStatus.login.status, 'success', `Login failed: ${finalLoginStatus.login.message}`);
-  const browserSt = JSON.parse(fs.readFileSync(mockBrowserStateFile, 'utf8'));
+  let browserSt = JSON.parse(fs.readFileSync(mockBrowserStateFile, 'utf8'));
+  for (let i = 0; i < 20 && !browserSt.closed; i += 1) {
+    await new Promise((r) => setTimeout(r, 150));
+    browserSt = JSON.parse(fs.readFileSync(mockBrowserStateFile, 'utf8'));
+  }
   assert.ok(browserSt.polls >= 2, 'Expected same ticket to be re-verified until activated');
   assert.equal(browserSt.closed, true, 'Expected mock browser to be closed gracefully via CDP');
   const savedAfterLogin = fs.readFileSync(tmpCookie, 'utf8');
@@ -553,12 +578,63 @@ try {
   assert.equal(headlessBrowserSt.closed, true, 'Expected headless browser closed after login');
   const savedAfterHeadless = fs.readFileSync(tmpCookie, 'utf8');
   assert.ok(savedAfterHeadless.includes(HEADLESS_TICKET), 'Expected headless ticket saved');
+  assert.ok(savedAfterHeadless.includes(`session=${AI4S_SSO_SESSION}`), 'Expected AI4S SSO session cookie captured');
 
   const logsAfterHeadless = readJson(await httpReq(ADMIN_PORT, 'GET', '/api/logs', adminHeaders));
   const combinedAfter = bridgeStdout.join('') + JSON.stringify(logsAfterHeadless);
   assert.ok(!combinedAfter.includes(TEST_CAS_PASS), 'Password must never leak in logs/stdout');
   assert.ok(!combinedAfter.includes(HEADLESS_TICKET), 'Headless ticket must never leak in logs/stdout');
+  assert.ok(!combinedAfter.includes(AI4S_SSO_SESSION), 'AI4S SSO session cookie must never leak in logs/stdout');
   console.log('[PASS] 8. Persisted creds + headless CAPTCHA modal flow & zero password leakage verified');
+
+  // 9. cURL parser extracts quota balanceUrl/method & filters static assets (.woff2)
+  const curlApiRes = readJson(
+    await httpReq(
+      ADMIN_PORT,
+      'POST',
+      '/api/parse-curl',
+      adminHeaders,
+      JSON.stringify({
+        curl: `curl 'https://webvpn.hfut.edu.cn${CHANNEL_PREFIX}/api/user/quota?v=1' -X POST --data '{}' -H 'cookie: wengine_vpn_ticketwebvpn_hfut_edu_cn=${LOGIN_VALID_TICKET}'`,
+      })
+    )
+  );
+  assert.equal(curlApiRes.ok, true);
+  assert.equal(curlApiRes.hasBalanceUrl, true);
+  assert.equal(curlApiRes.balanceUrl, '/api/user/quota?v=1');
+  assert.equal(curlApiRes.balanceMethod, 'POST');
+
+  const curlFontRes = readJson(
+    await httpReq(
+      ADMIN_PORT,
+      'POST',
+      '/api/parse-curl',
+      adminHeaders,
+      JSON.stringify({
+        curl: `curl 'https://webvpn.hfut.edu.cn${CHANNEL_PREFIX}/static/AlibabaPuHuiTi-3-85-Bold.541b720d.woff2' -H 'cookie: wengine_vpn_ticketwebvpn_hfut_edu_cn=${LOGIN_VALID_TICKET}'`,
+      })
+    )
+  );
+  assert.equal(curlFontRes.ok, true);
+  assert.equal(curlFontRes.hasBalanceUrl, false);
+  assert.equal(curlFontRes.balanceUrl, '');
+  console.log('[PASS] 9. cURL parser extracts quota URL/method & filters static .woff2');
+
+  // 10. POST /api/quota/discover probes upstream & persists balanceUrl
+  const discoverRes = readJson(
+    await httpReq(
+      ADMIN_PORT,
+      'POST',
+      '/api/quota/discover',
+      adminHeaders,
+      JSON.stringify({ save: true })
+    )
+  );
+  assert.equal(discoverRes.ok, true);
+  assert.equal(discoverRes.balanceUrl, '/api/user/quota');
+  assert.equal(discoverRes.source, 'probe');
+  assert.equal(discoverRes.quota.config.balanceUrl, '/api/user/quota');
+  console.log('[PASS] 10. Quota endpoint auto-discovery & persistence verified');
 
   // 7. ADMIN_AUTH_ENABLED=false bypasses login while preserving Host/Origin CSRF checks
   const noAuthTmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hfut-noauth-test-'));
@@ -628,7 +704,7 @@ try {
     fs.rmSync(noAuthTmpDir, { recursive: true, force: true });
   }
 
-  console.log('ALL WEBVPN INTEGRATION TESTS PASSED (8/8)');
+  console.log('ALL WEBVPN INTEGRATION TESTS PASSED (10/10)');
 } finally {
   bridge.kill('SIGTERM');
   await new Promise((resolve) => bridge.once('exit', resolve));

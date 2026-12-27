@@ -13,6 +13,100 @@ function formatTimestamp(d = new Date()) {
   return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
 }
 
+const WENGINE_PREFIX_RE = /^(\/(?:https?|http-\d+)\/[0-9a-fA-F]+)/;
+const STATIC_EXT_RE = /\.(?:woff2?|ttf|eot|otf|m?js|cjs|css|map|png|jpe?g|gif|svg|ico|webp|html?|pdf|mp4|webm)$/i;
+const QUOTA_KEY_RE = /(?:^|_)(?:quota|quotas|balance|remaining|total_cost|hard_limit|credit|credits|usage)(?:$|_)/i;
+const QUOTA_PATH_RE = /quota|balance|billing|credit|subscription/i;
+const COMMON_QUOTA_PATHS = [
+  '/v2/billing/me',
+  '/api/user/quota',
+  '/api/quota',
+  '/api/user/balance',
+  '/api/v1/quota',
+  '/api/v1/user/quota',
+  '/v1/dashboard/billing/subscription',
+  '/api/billing/quota',
+];
+const OPENAPI_PREFERRED_QUOTA_PATHS = [
+  '/v2/billing/me',
+  '/v2/billing/me/usage-overview',
+  '/v2/billing/my-group-model-quotas',
+  '/api/user/quota',
+  '/api/user/balance',
+  '/v1/dashboard/billing/subscription',
+];
+
+export function pickQuotaPathFromOpenApi(spec) {
+  const paths = spec && typeof spec === 'object' ? spec.paths : null;
+  if (!paths || typeof paths !== 'object') return '';
+  for (const preferred of OPENAPI_PREFERRED_QUOTA_PATHS) {
+    if (paths[preferred] && paths[preferred].get) {
+      return preferred;
+    }
+  }
+  for (const [p, def] of Object.entries(paths)) {
+    if (p.includes('{') || !def || !def.get) continue;
+    if (/\/(?:billing\/me|my-quota|user\/quota|quota\/me|balance)$/i.test(p)) {
+      return p;
+    }
+  }
+  return '';
+}
+
+export function isStaticAssetPath(rawPath) {
+  if (typeof rawPath !== 'string') return true;
+  const cleaned = rawPath.split('?')[0].split('#')[0].trim();
+  if (!cleaned || cleaned === '/') return true;
+  if (/^\/(?:static|assets|_next|fonts)\//i.test(cleaned)) return true;
+  return STATIC_EXT_RE.test(cleaned);
+}
+
+export function extractBalanceEndpointFromUrl(rawUrl) {
+  if (typeof rawUrl !== 'string' || !rawUrl.trim()) return '';
+  let u;
+  try {
+    u = new URL(rawUrl.trim());
+  } catch {
+    return '';
+  }
+  let relPath = u.pathname || '/';
+  const wm = relPath.match(WENGINE_PREFIX_RE);
+  if (wm) {
+    relPath = relPath.slice(wm[1].length) || '/';
+  }
+  if (!relPath.startsWith('/')) relPath = `/${relPath}`;
+  if (relPath === '/' || isStaticAssetPath(relPath)) return '';
+  return `${relPath}${u.search || ''}`;
+}
+
+function hasQuotaKey(obj, depth = 0) {
+  if (!obj || typeof obj !== 'object' || depth > 2) return false;
+  if (Array.isArray(obj)) {
+    return obj.length > 0 && typeof obj[0] === 'object' && hasQuotaKey(obj[0], depth + 1);
+  }
+  for (const [k, v] of Object.entries(obj)) {
+    if (QUOTA_KEY_RE.test(k)) return true;
+    if ((k === 'data' || k === 'result' || k === 'user') && v && typeof v === 'object') {
+      if (hasQuotaKey(v, depth + 1)) return true;
+    }
+  }
+  return false;
+}
+
+export function looksLikeQuotaEndpoint(urlPath, responseText) {
+  if (isStaticAssetPath(urlPath)) return false;
+  if (typeof responseText !== 'string' || !responseText.trim()) return false;
+  let parsed;
+  try {
+    parsed = JSON.parse(responseText);
+  } catch {
+    return false;
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return false;
+  if (hasQuotaKey(parsed)) return true;
+  return QUOTA_PATH_RE.test(String(urlPath || ''));
+}
+
 export function parseCookieString(raw) {
   const map = new Map();
   if (typeof raw !== 'string') return map;
@@ -476,6 +570,8 @@ export function createWebvpnSessionManager({
   getWebvpnOrigin,
   getProfileDir,
   getCreds = () => ({ username: '', password: '' }),
+  shouldAutoDiscoverQuota = () => false,
+  onQuotaDiscovered = () => {},
   browserPathOverride = '',
   onLog = () => {},
   onStatusChange = () => {},
@@ -854,6 +950,273 @@ export function createWebvpnSessionManager({
     return false;
   }
 
+  function probeHttpWithHeaders(targetUrl, headers = {}, timeoutMs = 8000, maxBytes = 65536) {
+    const clientMod = targetUrl.protocol === 'https:' ? https : http;
+    return new Promise((resolve) => {
+      const req = clientMod.request(
+        targetUrl,
+        {
+          method: 'GET',
+          timeout: timeoutMs,
+          headers: {
+            Host: targetUrl.host,
+            Accept: 'application/json',
+            'Accept-Encoding': 'identity',
+            'User-Agent': 'HFUT-AI4S-Bridge/1.0',
+            ...headers,
+          },
+        },
+        (res) => {
+          const status = res.statusCode || 0;
+          const ct = String(res.headers['content-type'] || '').toLowerCase();
+          const chunks = [];
+          let bytes = 0;
+          res.on('data', (c) => {
+            if (bytes < maxBytes) {
+              chunks.push(c);
+              bytes += c.length;
+            }
+          });
+          res.on('end', () => {
+            resolve({ status, contentType: ct, text: Buffer.concat(chunks).toString('utf8'), err: null });
+          });
+        }
+      );
+      req.on('timeout', () => req.destroy(new Error('TIMEOUT')));
+      req.on('error', (err) => resolve({ status: 0, contentType: '', text: '', err }));
+      req.end();
+    });
+  }
+
+  async function sniffQuotaViaCdp(pageWsUrl, upstreamBaseUrl, timeoutMs = 5000) {
+    if (!pageWsUrl || !upstreamBaseUrl || typeof globalThis.WebSocket !== 'function') {
+      return null;
+    }
+    return new Promise((resolve) => {
+      let settled = false;
+      let ws = null;
+      let nextId = 1;
+      const pendingResponses = new Map();
+      const bodyRequests = new Map();
+
+      const finish = (val) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        try {
+          if (ws && (ws.readyState === 0 || ws.readyState === 1)) ws.close();
+        } catch {
+          // ignore
+        }
+        resolve(val);
+      };
+
+      const timer = setTimeout(() => finish(null), Math.max(1500, timeoutMs));
+
+      const send = (method, params = {}) => {
+        const id = nextId++;
+        try {
+          ws.send(JSON.stringify({ id, method, params }));
+        } catch {
+          return 0;
+        }
+        return id;
+      };
+
+      try {
+        ws = new globalThis.WebSocket(pageWsUrl);
+      } catch {
+        return finish(null);
+      }
+
+      ws.addEventListener('open', () => {
+        send('Network.enable');
+        send('Page.navigate', { url: upstreamBaseUrl });
+      });
+
+      ws.addEventListener('message', (event) => {
+        if (settled) return;
+        let msg;
+        try {
+          msg = JSON.parse(typeof event.data === 'string' ? event.data : String(event.data || ''));
+        } catch {
+          return;
+        }
+        if (msg.method === 'Network.responseReceived') {
+          const resp = msg.params?.response || {};
+          const mime = String(resp.mimeType || '').toLowerCase();
+          const reqUrl = String(resp.url || '');
+          const status = Number(resp.status || 0);
+          if (status >= 200 && status < 300 && mime.includes('json')) {
+            const relPath = extractBalanceEndpointFromUrl(reqUrl);
+            if (relPath && msg.params?.requestId) {
+              const id = send('Network.getResponseBody', { requestId: msg.params.requestId });
+              if (id > 0) {
+                bodyRequests.set(id, { relPath, method: 'GET' });
+                pendingResponses.set(msg.params.requestId, relPath);
+              }
+            }
+          }
+          return;
+        }
+        if (msg.id && bodyRequests.has(msg.id)) {
+          const meta = bodyRequests.get(msg.id);
+          bodyRequests.delete(msg.id);
+          const body = String(msg.result?.body || '');
+          if (body && looksLikeQuotaEndpoint(meta.relPath, body)) {
+            finish({ ok: true, balanceUrl: meta.relPath, balanceMethod: meta.method, source: 'cdp' });
+          }
+        }
+      });
+
+      ws.addEventListener('error', () => finish(null));
+      ws.addEventListener('close', () => finish(null));
+    });
+  }
+
+  async function discoverQuotaEndpoint({
+    upstreamBaseUrl = '',
+    cookie = '',
+    apiKey = '',
+    pageWsUrl = '',
+    timeoutMs = 8000,
+  } = {}) {
+    const base = String(upstreamBaseUrl || getUpstreamBaseUrl?.() || '').trim().replace(/\/+$/, '');
+    if (!base) {
+      return { ok: false, error: '未配置上游地址(UPSTREAM_BASE_URL)' };
+    }
+    const headers = {};
+    const activeCookie = cookie || getActiveCookie?.() || '';
+    if (activeCookie) headers.Cookie = activeCookie;
+    if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
+
+    // 1. Prefer OpenAPI schema discovery (works on GPUStack / HFUT AI4S without API key management perm)
+    try {
+      const openApiUrl = new URL(`${base}/openapi.json`);
+      const specHeaders = activeCookie ? { Cookie: activeCookie } : {};
+      const specRes = await probeHttpWithHeaders(openApiUrl, specHeaders, 6000, 4 * 1024 * 1024);
+      if (!specRes.err && specRes.status >= 200 && specRes.status < 300 && specRes.contentType.includes('json')) {
+        const spec = JSON.parse(specRes.text);
+        const foundPath = pickQuotaPathFromOpenApi(spec);
+        if (foundPath) {
+          return { ok: true, balanceUrl: foundPath, balanceMethod: 'GET', source: 'openapi' };
+        }
+      }
+    } catch {
+      // fall through to path probing
+    }
+
+    for (const relPath of COMMON_QUOTA_PATHS) {
+      let targetUrl;
+      try {
+        targetUrl = new URL(`${base}${relPath}`);
+      } catch {
+        continue;
+      }
+      const res = await probeHttpWithHeaders(targetUrl, headers, 4000);
+      if (res.err || res.status < 200 || res.status >= 300) continue;
+      if (res.contentType.includes('text/html')) continue;
+      if (looksLikeQuotaEndpoint(relPath, res.text)) {
+        return { ok: true, balanceUrl: relPath, balanceMethod: 'GET', source: 'probe' };
+      }
+    }
+
+    if (pageWsUrl) {
+      const sniffed = await sniffQuotaViaCdp(pageWsUrl, base, Math.min(timeoutMs, 5000));
+      if (sniffed?.ok) {
+        return sniffed;
+      }
+    }
+
+    return {
+      ok: false,
+      error: '未自动探测到上游额度查询接口，请粘贴该接口的Copy as cURL或手动填写路径',
+    };
+  }
+
+  async function completeUpstreamCasSso(session, currentCookieStr) {
+    try {
+      if (!isWebvpnUpstream?.()) return currentCookieStr;
+      const base = String(getUpstreamBaseUrl?.() || '').trim().replace(/\/+$/, '');
+      if (!base) return currentCookieStr;
+      const pageWsUrl = session.pageWsUrl || (await getPageWsUrl(session.cdpPort));
+      if (!pageWsUrl) return currentCookieStr;
+      session.pageWsUrl = pageWsUrl;
+
+      const ssoUrl = `${base}/auth/cas/login`;
+      const beforeMap = parseCookieString(currentCookieStr);
+      await sendCdpCommand(pageWsUrl, 'Page.navigate', { url: ssoUrl }, 5000);
+
+      const deadline = Date.now() + 6000;
+      while (Date.now() < deadline) {
+        await sleep(400);
+        const cookies = await readCdpCookies(session.cdpPort);
+        const nextCookieStr = extractCookiesForHost(cookies, session.targetHost);
+        if (!nextCookieStr) continue;
+        const nextMap = parseCookieString(nextCookieStr);
+        let hasNewNonVpnCookie = false;
+        for (const k of nextMap.keys()) {
+          if (!beforeMap.has(k) && !k.toLowerCase().includes('wengine_vpn_ticket')) {
+            hasNewNonVpnCookie = true;
+            break;
+          }
+        }
+        let billingOk = false;
+        if (!hasNewNonVpnCookie) {
+          const probe = await probeHttpWithHeaders(
+            new URL(`${base}/v2/billing/me`),
+            { Cookie: nextCookieStr },
+            2500
+          );
+          billingOk = !probe.err && probe.status === 200 && probe.contentType.includes('json');
+        }
+        if (hasNewNonVpnCookie || billingOk) {
+          const mergedMap = new Map(beforeMap);
+          for (const [k, v] of nextMap.entries()) {
+            mergedMap.set(k, v);
+          }
+          const combined = serializeCookieMap(mergedMap);
+          if (combined) {
+            saveCookie(combined);
+            loginState.message = '登录成功，已同步捕获WebVPN与AI4S会话Cookie';
+            onLog({
+              method: 'AI4S_SSO',
+              path: '/auth/cas/login',
+              model: '-',
+              status: 200,
+              durationMs: 0,
+              kind: 'system',
+            });
+            onStatusChange();
+            return combined;
+          }
+        }
+      }
+    } catch {
+      // never fail WebVPN login due to optional AI4S SSO capture
+    }
+    return currentCookieStr;
+  }
+
+  async function maybeAutoDiscoverQuota(cookieStr, pageWsUrl = '') {
+    try {
+      if (typeof shouldAutoDiscoverQuota !== 'function' || !shouldAutoDiscoverQuota()) {
+        return;
+      }
+      const found = await discoverQuotaEndpoint({
+        upstreamBaseUrl: getUpstreamBaseUrl?.() || '',
+        cookie: cookieStr,
+        pageWsUrl,
+        timeoutMs: 5000,
+      });
+      if (found?.ok && typeof onQuotaDiscovered === 'function') {
+        onQuotaDiscovered(found);
+      }
+    } catch {
+      // never fail login flow due to quota discovery
+    }
+  }
+
   function finishLoginSuccess(session, cookieStr, durationMs, message) {
     saveCookie(cookieStr);
     session.done = true;
@@ -1089,6 +1452,8 @@ export function createWebvpnSessionManager({
                 ? mergeSetCookieHeaders(cookieStr, existingCheck.setCookie).cookie
                 : cookieStr;
               finishLoginSuccess(session, merged || cookieStr, existingCheck.durationMs, '检测到有效会话，已自动更新Cookie并关闭后台页面');
+              const ssoCookie = await completeUpstreamCasSso(session, merged || cookieStr);
+              await maybeAutoDiscoverQuota(ssoCookie, session.pageWsUrl);
               await closeBrowserGracefully(session);
               await runKeepaliveCheck().catch(() => {});
               return;
@@ -1151,6 +1516,8 @@ export function createWebvpnSessionManager({
                 ? mergeSetCookieHeaders(cookieStr, check.setCookie).cookie
                 : cookieStr;
               finishLoginSuccess(session, merged || cookieStr, check.durationMs, '登录成功，已自动捕获并热加载WebVPN Cookie');
+              const ssoCookie = await completeUpstreamCasSso(session, merged || cookieStr);
+              await maybeAutoDiscoverQuota(ssoCookie, session.pageWsUrl);
               await closeBrowserGracefully(session);
               await runKeepaliveCheck().catch(() => {});
               return;
@@ -1290,6 +1657,8 @@ export function createWebvpnSessionManager({
               ? mergeSetCookieHeaders(cookieStr, check.setCookie).cookie
               : cookieStr;
             finishLoginSuccess(session, merged || cookieStr, check.durationMs, '登录成功，已自动捕获WebVPN Cookie并关闭后台页面');
+            const ssoCookie = await completeUpstreamCasSso(session, merged || cookieStr);
+            await maybeAutoDiscoverQuota(ssoCookie, session.pageWsUrl);
             await closeBrowserGracefully(session);
             await runKeepaliveCheck().catch(() => {});
             return { ok: true, status: 'success', login: getLoginState() };
@@ -1391,6 +1760,7 @@ export function createWebvpnSessionManager({
     markExpired,
     verifyCookieOnline,
     runKeepaliveCheck,
+    discoverQuotaEndpoint,
     startBrowserLogin,
     refreshCaptcha,
     submitCaptcha,

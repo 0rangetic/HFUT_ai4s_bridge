@@ -6,7 +6,11 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { createQuotaGuard, estimateRequestTokens } from './plugins/quota-guard.mjs';
-import { createWebvpnSessionManager } from './plugins/webvpn-session.mjs';
+import {
+  createWebvpnSessionManager,
+  isStaticAssetPath,
+  extractBalanceEndpointFromUrl,
+} from './plugins/webvpn-session.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -464,6 +468,24 @@ const webvpnSession = createWebvpnSessionManager({
   getWebvpnOrigin: () => getWebvpnOrigin(),
   getProfileDir: () => webvpnProfileDir,
   getCreds: () => loadWebvpnCreds(),
+  shouldAutoDiscoverQuota: () => {
+    const cur = String(quotaGuard.getPublicState()?.config?.balanceUrl || '').trim();
+    if (!cur) return true;
+    const rel = extractBalanceEndpointFromUrl(cur);
+    return !rel || isStaticAssetPath(rel);
+  },
+  onQuotaDiscovered: ({ balanceUrl, balanceMethod }) => {
+    quotaGuard.updateConfig({ balanceUrl, balanceMethod });
+    emitLog({
+      method: 'QUOTA_DISCOVER',
+      path: balanceUrl,
+      model: '-',
+      status: 200,
+      durationMs: 0,
+      kind: 'system',
+    });
+    broadcastStatus();
+  },
   onLog: (entry) => emitLog(entry),
   onStatusChange: () => broadcastStatus(),
 });
@@ -1641,11 +1663,19 @@ function parseCurlInput(raw) {
 
   cookie = normalizeCookie(cookie);
 
+  const balanceUrl = extractedUrl ? extractBalanceEndpointFromUrl(extractedUrl) : '';
+  const balanceMethod = /(?:-X|--request)\s+['"]?POST['"]?|\s(?:-d|--data|--data-raw|--data-binary)\s/i.test(normalized)
+    ? 'POST'
+    : 'GET';
+
   return {
     upstreamBaseUrl: baseUrl,
     webvpnCookie: cookie,
+    balanceUrl,
+    balanceMethod,
     hasUrl: Boolean(baseUrl),
     hasCookie: Boolean(cookie),
+    hasBalanceUrl: Boolean(balanceUrl),
   };
 }
 
@@ -2440,6 +2470,36 @@ async function handleAdminRequest(req, res) {
   if (method === 'POST' && pathname === '/api/quota/check') {
     const result = await quotaGuard.checkUpstreamBalance();
     return sendJson(res, 200, { ...result, quota: result.state });
+  }
+
+  if (method === 'POST' && pathname === '/api/quota/discover') {
+    try {
+      const raw = await readRawBody(req, 65536);
+      const body = raw.length > 0 ? JSON.parse(raw.toString('utf8')) : {};
+      const result = await webvpnSession.discoverQuotaEndpoint({
+        upstreamBaseUrl: config.upstreamBaseUrl,
+        cookie: getActiveWebvpnCookie(),
+        apiKey: getAnyActiveApiKey(),
+      });
+      if (result.ok && body.save !== false) {
+        quotaGuard.updateConfig({
+          balanceUrl: result.balanceUrl,
+          balanceMethod: result.balanceMethod || 'GET',
+        });
+        emitLog({
+          method: 'QUOTA_DISCOVER',
+          path: result.balanceUrl,
+          model: '-',
+          status: 200,
+          durationMs: 0,
+          kind: 'system',
+        });
+        broadcastStatus();
+      }
+      return sendJson(res, 200, { ...result, quota: quotaGuard.getPublicState() });
+    } catch (err) {
+      return sendJson(res, 400, { ok: false, error: err.message });
+    }
   }
 
   if (method === 'POST' && pathname === '/api/quota/reset') {

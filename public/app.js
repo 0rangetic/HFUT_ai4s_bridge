@@ -978,10 +978,15 @@ function bindEvents() {
         dirtyUpstreamUrl = true;
       }
       if (res.webvpnCookie) $('webvpnCookie').value = res.webvpnCookie;
+      if (res.hasBalanceUrl && $('quotaBalanceUrl')) {
+        $('quotaBalanceUrl').value = res.balanceUrl;
+        if ($('quotaBalanceMethod')) $('quotaBalanceMethod').value = res.balanceMethod || 'GET';
+        dirtyQuotaForm = true;
+      }
       updateRequiredFieldHighlights();
       showToast(
-        res.hasUrl || res.hasCookie
-          ? '解析成功，请点击“保存配置”使其生效'
+        res.hasUrl || res.hasCookie || res.hasBalanceUrl
+          ? `解析成功${res.hasBalanceUrl ? '（已同步填入额度查询URL）' : ''}，请点击“保存配置”使其生效`
           : '未识别到URL或Cookie'
       );
     } catch (err) {
@@ -1162,6 +1167,28 @@ function bindEvents() {
       showToast(`查询失败：${err.message}`);
     }
   });
+
+  if ($('btnQuotaDiscover')) {
+    $('btnQuotaDiscover').addEventListener('click', async () => {
+      try {
+        const res = await apiJson('/api/quota/discover', {
+          method: 'POST',
+          body: JSON.stringify({ save: true }),
+        });
+        if (res.quota) renderQuota(res.quota);
+        if (res.ok) {
+          dirtyQuotaForm = false;
+          $('quotaBalanceUrl').value = res.balanceUrl;
+          $('quotaBalanceMethod').value = res.balanceMethod || 'GET';
+          showToast(`已自动提取并保存额度URL：${res.balanceUrl}`);
+        } else {
+          showToast(`未找到额度URL：${res.error || '请手动填写'}`);
+        }
+      } catch (err) {
+        showToast(`自动提取失败：${err.message}`);
+      }
+    });
+  }
 
   $('btnUntripQuota').addEventListener('click', async () => {
     try {

@@ -9,6 +9,10 @@ import {
   extractCookiesForHost,
   detectInstalledBrowser,
   formatDisconnectReason,
+  isStaticAssetPath,
+  extractBalanceEndpointFromUrl,
+  looksLikeQuotaEndpoint,
+  pickQuotaPathFromOpenApi,
 } from '../plugins/webvpn-session.mjs';
 
 // 1. parseCookieString & serializeCookieMap
@@ -102,4 +106,62 @@ import {
   console.log('[PASS] 5. detectInstalledBrowser override detection');
 }
 
-console.log('ALL WEBVPN UNIT TESTS PASSED (5/5)');
+// 6. isStaticAssetPath, extractBalanceEndpointFromUrl, looksLikeQuotaEndpoint
+{
+  assert.equal(isStaticAssetPath('/static/AlibabaPuHuiTi-3-85-Bold.541b720d.woff2'), true);
+  assert.equal(isStaticAssetPath('/assets/app.js'), true);
+  assert.equal(isStaticAssetPath('/favicon.ico'), true);
+  assert.equal(isStaticAssetPath('/'), true);
+  assert.equal(isStaticAssetPath('/api/user/quota'), false);
+
+  assert.equal(
+    extractBalanceEndpointFromUrl(
+      'https://webvpn.hfut.edu.cn/http/77726476706e69737468656265737421a1a013d2746126022a5bc7fec802/api/user/quota?detail=1'
+    ),
+    '/api/user/quota?detail=1'
+  );
+  assert.equal(
+    extractBalanceEndpointFromUrl(
+      'https://webvpn.hfut.edu.cn/http/77726476706e69737468656265737421a1a013d2746126022a5bc7fec802/static/AlibabaPuHuiTi-3-85-Bold.541b720d.woff2'
+    ),
+    ''
+  );
+  assert.equal(extractBalanceEndpointFromUrl('https://webvpn.hfut.edu.cn/'), '');
+
+  assert.equal(
+    looksLikeQuotaEndpoint('/api/user/info', '{"user_id":478,"quotas":[],"total_cost":0,"updated_at":null,"enforced":false}'),
+    true
+  );
+  assert.equal(
+    looksLikeQuotaEndpoint('/api/user/quota', '{"ok":true}'),
+    true
+  );
+  assert.equal(
+    looksLikeQuotaEndpoint('/static/font.woff2', '{"quota":100}'),
+    false
+  );
+  assert.equal(
+    looksLikeQuotaEndpoint('/api/ping', '{"pong":true}'),
+    false
+  );
+  assert.equal(
+    pickQuotaPathFromOpenApi({
+      paths: {
+        '/v2/billing/quotas/{user_id}': { get: {} },
+        '/v2/billing/me': { get: {} },
+      },
+    }),
+    '/v2/billing/me'
+  );
+  assert.equal(
+    pickQuotaPathFromOpenApi({
+      paths: {
+        '/v2/billing/quotas/{user_id}': { get: {} },
+      },
+    }),
+    ''
+  );
+  console.log('[PASS] 6. Static asset filter & quota URL extraction/detection');
+}
+
+console.log('ALL WEBVPN UNIT TESTS PASSED (6/6)');

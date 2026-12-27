@@ -611,12 +611,27 @@ export function createQuotaGuard({
     }
 
     try {
-      const res = await requestRaw({
+      let res = await requestRaw({
         url: targetUrl,
         method: state.config.balanceMethod,
         headers,
         timeout: 15000,
       });
+
+      if (
+        res.status === 403 &&
+        cookie &&
+        /api key|management/i.test(res.text || '')
+      ) {
+        const cookieOnlyHeaders = { ...headers };
+        delete cookieOnlyHeaders.Authorization;
+        res = await requestRaw({
+          url: targetUrl,
+          method: state.config.balanceMethod,
+          headers: cookieOnlyHeaders,
+          timeout: 15000,
+        });
+      }
 
       ks.lastCheckedAt = formatTimestamp();
       const ct = String(res.headers['content-type'] || '').toLowerCase();
