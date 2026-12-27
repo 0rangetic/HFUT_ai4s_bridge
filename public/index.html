@@ -19,6 +19,7 @@
       <div class="topbar-actions">
         <span id="bridgeBadge" class="pill pill-ok">桥服务运行中</span>
         <span id="webvpnBadge" class="pill pill-muted">WebVPN未检测</span>
+        <button id="btnWebvpnLoginTop" class="btn btn-primary" type="button">一键登录WebVPN</button>
         <a class="btn btn-ghost" href="https://webvpn.hfut.edu.cn/" target="_blank" rel="noreferrer">打开合工大WebVPN</a>
         <button id="btnKeepalive" class="btn btn-secondary" type="button">立即保活检测</button>
         <button id="btnRefresh" class="btn btn-ghost" type="button">刷新状态</button>
@@ -62,9 +63,28 @@
           <span id="cookieBadge" class="pill pill-muted">Cookie未配置</span>
         </div>
 
+        <div class="webvpn-login-box">
+          <div class="field-label">
+            WebVPN自动填充登录（推荐）：保存学号与密码后，点击“一键登录WebVPN”不再弹出浏览器窗口，直接在当前页面弹窗输入图形验证码即可
+          </div>
+          <div class="creds-inline-form">
+            <input id="webvpnUsername" type="text" autocomplete="username" placeholder="统一身份认证学号/工号" />
+            <input id="webvpnPassword" type="password" autocomplete="current-password" placeholder="统一身份认证密码（留空保持不变）" />
+            <button id="btnSaveWebvpnCreds" class="btn btn-secondary" type="button">保存账密</button>
+            <button id="btnClearWebvpnCreds" class="btn btn-ghost" type="button">清空</button>
+          </div>
+          <div id="webvpnCredsHint" class="field-hint">尚未保存统一身份认证账密（仅本机0600权限保存，不上传、不写日志）</div>
+          <div class="row-actions">
+            <button id="btnWebvpnLogin" class="btn btn-primary" type="button">一键登录WebVPN</button>
+            <button id="btnWebvpnLoginVisible" class="btn btn-ghost" type="button">弹窗手动登录</button>
+            <button id="btnWebvpnLoginCancel" class="btn btn-ghost hidden" type="button">取消登录</button>
+          </div>
+          <div id="webvpnLoginBanner" class="login-banner hidden"></div>
+        </div>
+
         <div class="curl-box">
           <label for="curlInput" class="field-label">
-            快速导入：在浏览器打开WebVPN下的AI4S页面，F12复制任意请求的<code>Copy as cURL</code>粘贴到此处
+            备用方式：粘贴<code>Copy as cURL</code>快速导入（适用于无桌面环境/Termux）
           </label>
           <textarea id="curlInput" rows="3" placeholder="粘贴 curl 'https://webvpn.hfut.edu.cn/http/...' -H 'cookie: wengine_vpn_ticketwebvpn_hfut_edu_cn=...'"></textarea>
           <div class="row-actions">
@@ -573,6 +593,30 @@
         <div id="adminAuthError" class="auth-error hidden"></div>
         <div class="row-actions">
           <button id="btnAdminLogin" class="btn btn-primary" type="submit">验证并进入控制台</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <div id="captchaModalOverlay" class="auth-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="captchaModalTitle">
+    <div class="auth-card captcha-modal-card">
+      <h2 id="captchaModalTitle">输入WebVPN图形验证码</h2>
+      <p class="field-hint">后台已自动加载统一身份认证页面，请输入下方图形验证码完成登录，成功后本窗口将自动关闭。</p>
+      <div class="captcha-preview-row">
+        <div class="captcha-img-box">
+          <img id="captchaModalImg" alt="图形验证码" title="点击刷新验证码" />
+        </div>
+        <button id="btnRefreshCaptcha" class="btn btn-secondary" type="button">换一张</button>
+      </div>
+      <form id="captchaModalForm" class="form-grid">
+        <div class="field">
+          <label for="captchaModalInput" class="field-label">图形验证码</label>
+          <input id="captchaModalInput" type="text" autocomplete="off" placeholder="请输入图中字符" required />
+        </div>
+        <div id="captchaModalError" class="auth-error hidden"></div>
+        <div class="row-actions">
+          <button id="btnSubmitCaptcha" class="btn btn-primary" type="submit">确认登录</button>
+          <button id="btnCancelCaptcha" class="btn btn-ghost" type="button">取消</button>
         </div>
       </form>
     </div>

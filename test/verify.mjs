@@ -688,6 +688,40 @@ async function main() {
   assert.equal(parsedJson.upstreamBaseUrl, 'https://webvpn.hfut.edu.cn/http/77726476706e69737468656265737421a1a2a3');
   assert.equal(parsedJson.webvpnCookie, 'wengine_vpn_ticketwebvpn_hfut_edu_cn=parsed_ticket_777');
 
+  const homeCurlSample = `curl 'https://webvpn.hfut.edu.cn/' -H 'cookie: wengine_vpn_ticketwebvpn_hfut_edu_cn=home_ticket_888'`;
+  const parsedHomeCurl = await httpCall({
+    port: ADMIN_PORT,
+    method: 'POST',
+    path: '/api/parse-curl',
+    headers: {
+      Host: `127.0.0.1:${ADMIN_PORT}`,
+      'Content-Type': 'application/json',
+      'X-Admin-Token': TEST_ADMIN_TOKEN,
+    },
+    body: JSON.stringify({ curl: homeCurlSample }),
+  });
+  assert.equal(parsedHomeCurl.status, 200);
+  const parsedHomeJson = JSON.parse(parsedHomeCurl.text);
+  assert.equal(parsedHomeJson.upstreamBaseUrl, '');
+  assert.equal(parsedHomeJson.hasUrl, false);
+  assert.equal(parsedHomeJson.webvpnCookie, 'wengine_vpn_ticketwebvpn_hfut_edu_cn=home_ticket_888');
+
+  const badUpstreamRes = await httpCall({
+    port: ADMIN_PORT,
+    method: 'POST',
+    path: '/api/config',
+    headers: {
+      Host: `127.0.0.1:${ADMIN_PORT}`,
+      Origin: `http://127.0.0.1:${ADMIN_PORT}`,
+      'Content-Type': 'application/json',
+      'X-Admin-Token': TEST_ADMIN_TOKEN,
+    },
+    body: JSON.stringify({ upstreamBaseUrl: 'https://webvpn.hfut.edu.cn' }),
+  });
+  assert.equal(badUpstreamRes.status, 400);
+  const badUpstreamJson = JSON.parse(badUpstreamRes.text);
+  assert.ok(badUpstreamJson.error, 'Expected error message for bare WebVPN upstreamBaseUrl');
+
   const benchRes = await httpCall({
     port: ADMIN_PORT,
     method: 'POST',

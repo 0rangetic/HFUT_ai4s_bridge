@@ -9,7 +9,7 @@
   },
   "scripts": {
     "start": "node bridge.mjs",
-    "test": "node test/unit-quota.mjs && node test/verify.mjs && node test/verify-pool.mjs && node test/verify-quota.mjs",
+    "test": "node test/unit-quota.mjs && node test/unit-webvpn.mjs && node test/verify.mjs && node test/verify-pool.mjs && node test/verify-quota.mjs && node test/verify-webvpn.mjs",
     "test:mobile": "node mobile/verify-mobile.mjs",
     "bench": "node scripts/bench-tps.mjs"
   }

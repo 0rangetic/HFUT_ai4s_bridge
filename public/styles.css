@@ -272,6 +272,88 @@ code, pre {
   color: var(--err-text);
 }
 
+.webvpn-login-box {
+  background: #eff6ff;
+  border: 1px solid #bfdbfe;
+  border-radius: 10px;
+  padding: 12px;
+  margin-bottom: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.creds-inline-form {
+  display: grid;
+  grid-template-columns: 1fr 1fr auto auto;
+  gap: 8px;
+  align-items: center;
+}
+
+@media (max-width: 720px) {
+  .creds-inline-form {
+    grid-template-columns: 1fr;
+  }
+}
+
+.captcha-modal-card {
+  max-width: 400px;
+}
+
+.captcha-preview-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin: 12px 0;
+}
+
+.captcha-img-box {
+  flex: 1;
+  min-height: 52px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: #f8fafc;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  padding: 4px;
+}
+
+.captcha-img-box img {
+  max-width: 100%;
+  max-height: 56px;
+  cursor: pointer;
+  display: block;
+}
+
+.login-banner {
+  font-size: 12px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--muted-bg);
+  color: var(--text);
+  border: 1px solid var(--border);
+}
+
+.login-banner.is-active {
+  background: #dbeafe;
+  color: #1e40af;
+  border-color: #93c5fd;
+}
+
+.login-banner.is-ok {
+  background: var(--ok-bg);
+  color: var(--ok-text);
+  border-color: #86efac;
+}
+
+.login-banner.is-err {
+  background: var(--err-bg);
+  color: var(--err-text);
+  border-color: #fca5a5;
+}
+
 .curl-box {
   background: #f8fafc;
   border: 1px dashed #cbd5e1;

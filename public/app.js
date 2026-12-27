@@ -140,9 +140,16 @@ function renderStatus(data) {
     setPill(vpnBadge, 'pill-muted', 'WebVPN未检测');
     kpiVpn.textContent = '未检测';
   }
-  $('kpiWebvpnMeta').textContent = webvpn.lastCheckedAt
-    ? `${webvpn.lastCheckedAt} · ${webvpn.lastMessage}`
-    : webvpn.lastMessage;
+  const metaParts = [];
+  if (webvpn.lastCheckedAt) metaParts.push(webvpn.lastCheckedAt);
+  if (webvpn.lastMessage) metaParts.push(webvpn.lastMessage);
+  if (Number(webvpn.cookieRenewCount || 0) > 0) {
+    metaParts.push(`自动续期${webvpn.cookieRenewCount}次`);
+  }
+  $('kpiWebvpnMeta').textContent = metaParts.join(' · ') || '等待检测';
+
+  renderWebvpnCreds(webvpn.creds);
+  renderWebvpnLogin(webvpn.login);
 
   const total = metrics.totalRequests || 0;
   const rate = total > 0 ? Math.round((metrics.successRequests / total) * 100) : 0;
@@ -233,6 +240,102 @@ function renderStatus(data) {
   if (quota) {
     renderQuota(quota);
   }
+}
+
+function renderWebvpnCreds(creds) {
+  const userEl = $('webvpnUsername');
+  const hintEl = $('webvpnCredsHint');
+  if (!userEl || !hintEl) return;
+  if (creds?.configured) {
+    if (document.activeElement !== userEl && !userEl.dataset.dirty) {
+      userEl.value = creds.username || '';
+    }
+    hintEl.textContent = `已本机保存账密：${creds.usernameMasked || creds.username}（点击一键登录直接弹出验证码窗口）`;
+  } else {
+    hintEl.textContent = '尚未保存统一身份认证账密（仅本机0600权限保存，不上传、不写日志）';
+  }
+}
+
+let lastCaptchaModalOpen = false;
+
+function renderWebvpnLogin(login) {
+  const btnTop = $('btnWebvpnLoginTop');
+  const btnMain = $('btnWebvpnLogin');
+  const btnVisible = $('btnWebvpnLoginVisible');
+  const btnCancel = $('btnWebvpnLoginCancel');
+  const banner = $('webvpnLoginBanner');
+  if (!btnMain || !btnCancel || !banner) return;
+
+  const status = login?.status || 'idle';
+  const active = ['launching', 'waiting_user', 'waiting_captcha', 'submitting', 'verifying'].includes(status);
+  btnMain.disabled = active;
+  if (btnTop) btnTop.disabled = active;
+  if (btnVisible) btnVisible.disabled = active;
+
+  let btnLabel = '一键登录WebVPN';
+  if (active) {
+    if (status === 'waiting_captcha') btnLabel = '等待输入验证码...';
+    else if (status === 'submitting' || status === 'verifying') btnLabel = '正在校验会话...';
+    else if (status === 'waiting_user') btnLabel = '等待窗口登录...';
+    else btnLabel = '正在启动...';
+  }
+  btnMain.textContent = btnLabel;
+  if (btnTop) btnTop.textContent = btnLabel;
+  btnCancel.classList.toggle('hidden', !active);
+
+  const msg = login?.message || '';
+  if (!msg && status === 'idle') {
+    if (login && login.browserFound === false) {
+      banner.textContent = '未检测到本机Edge/Chrome浏览器，请使用下方cURL方式导入';
+      banner.className = 'login-banner is-err';
+    } else {
+      banner.textContent = '';
+      banner.className = 'login-banner hidden';
+    }
+  } else {
+    banner.textContent = msg;
+    if (status === 'success') {
+      banner.className = 'login-banner is-ok';
+    } else if (status === 'error') {
+      banner.className = 'login-banner is-err';
+    } else if (active) {
+      banner.className = 'login-banner is-active';
+    } else {
+      banner.className = 'login-banner';
+    }
+  }
+
+  // Secondary CAPTCHA modal handling
+  const modal = $('captchaModalOverlay');
+  const imgEl = $('captchaModalImg');
+  const errEl = $('captchaModalError');
+  const inputEl = $('captchaModalInput');
+  const submitBtn = $('btnSubmitCaptcha');
+  if (!modal || !imgEl || !errEl || !inputEl || !submitBtn) return;
+
+  const showModal = status === 'waiting_captcha' || status === 'submitting';
+  modal.classList.toggle('hidden', !showModal);
+  if (showModal) {
+    if (login?.captchaDataUrl && imgEl.src !== login.captchaDataUrl) {
+      imgEl.src = login.captchaDataUrl;
+    }
+    const errText = login?.errorDetail || '';
+    errEl.textContent = errText;
+    errEl.classList.toggle('hidden', !errText);
+    const busy = status === 'submitting';
+    submitBtn.disabled = busy;
+    submitBtn.textContent = busy ? '正在登录...' : '确认登录';
+    if (!lastCaptchaModalOpen) {
+      inputEl.value = '';
+      setTimeout(() => inputEl.focus(), 50);
+    }
+  } else if (lastCaptchaModalOpen) {
+    inputEl.value = '';
+    imgEl.removeAttribute('src');
+    errEl.textContent = '';
+    errEl.classList.add('hidden');
+  }
+  lastCaptchaModalOpen = showModal;
 }
 
 function renderQuota(quota) {
@@ -723,6 +826,136 @@ function bindEvents() {
   });
 
   $('btnRefresh').addEventListener('click', refreshAll);
+
+  const triggerWebvpnLogin = async (mode = 'auto') => {
+    try {
+      const res = await apiJson('/api/webvpn/login/start', {
+        method: 'POST',
+        body: JSON.stringify({ mode }),
+      });
+      if (res.login) renderWebvpnLogin(res.login);
+      if (res.alreadyRunning) {
+        showToast('登录流程已在进行中');
+      } else if (res.login?.mode === 'headless') {
+        showToast('正在后台加载验证码，稍后将弹出验证码输入框');
+      } else {
+        showToast('已启动WebVPN登录窗口，登录成功后将自动关闭');
+      }
+    } catch (err) {
+      showToast(`启动登录失败：${err.message}`);
+    }
+  };
+
+  if ($('webvpnUsername')) {
+    $('webvpnUsername').addEventListener('input', () => {
+      $('webvpnUsername').dataset.dirty = '1';
+    });
+  }
+
+  if ($('btnSaveWebvpnCreds')) {
+    $('btnSaveWebvpnCreds').addEventListener('click', async () => {
+      try {
+        const res = await apiJson('/api/webvpn/creds', {
+          method: 'POST',
+          body: JSON.stringify({
+            username: $('webvpnUsername').value.trim(),
+            password: $('webvpnPassword').value,
+          }),
+        });
+        $('webvpnUsername').dataset.dirty = '';
+        $('webvpnPassword').value = '';
+        renderWebvpnCreds(res.creds);
+        showToast('WebVPN账号密码已保存至本机');
+      } catch (err) {
+        showToast(`保存账密失败：${err.message}`);
+      }
+    });
+  }
+
+  if ($('btnClearWebvpnCreds')) {
+    $('btnClearWebvpnCreds').addEventListener('click', async () => {
+      try {
+        const res = await apiJson('/api/webvpn/creds', {
+          method: 'POST',
+          body: JSON.stringify({ clear: true }),
+        });
+        $('webvpnUsername').dataset.dirty = '';
+        $('webvpnUsername').value = '';
+        $('webvpnPassword').value = '';
+        renderWebvpnCreds(res.creds);
+        showToast('已清空本机保存的WebVPN账密');
+      } catch (err) {
+        showToast(`清空账密失败：${err.message}`);
+      }
+    });
+  }
+
+  if ($('btnWebvpnLoginTop')) {
+    $('btnWebvpnLoginTop').addEventListener('click', () => triggerWebvpnLogin('auto'));
+  }
+  if ($('btnWebvpnLogin')) {
+    $('btnWebvpnLogin').addEventListener('click', () => triggerWebvpnLogin('auto'));
+  }
+  if ($('btnWebvpnLoginVisible')) {
+    $('btnWebvpnLoginVisible').addEventListener('click', () => triggerWebvpnLogin('visible'));
+  }
+
+  const cancelWebvpnLogin = async () => {
+    try {
+      const res = await apiJson('/api/webvpn/login/cancel', { method: 'POST', body: '{}' });
+      if (res.login) renderWebvpnLogin(res.login);
+      showToast('已取消WebVPN登录');
+    } catch (err) {
+      showToast(`取消登录失败：${err.message}`);
+    }
+  };
+
+  if ($('btnWebvpnLoginCancel')) {
+    $('btnWebvpnLoginCancel').addEventListener('click', cancelWebvpnLogin);
+  }
+  if ($('btnCancelCaptcha')) {
+    $('btnCancelCaptcha').addEventListener('click', cancelWebvpnLogin);
+  }
+
+  const doRefreshCaptcha = async () => {
+    try {
+      const res = await apiJson('/api/webvpn/login/refresh-captcha', { method: 'POST', body: '{}' });
+      if (res.login) renderWebvpnLogin(res.login);
+      $('captchaModalInput').focus();
+    } catch (err) {
+      showToast(`刷新验证码失败：${err.message}`);
+    }
+  };
+
+  if ($('btnRefreshCaptcha')) {
+    $('btnRefreshCaptcha').addEventListener('click', doRefreshCaptcha);
+  }
+  if ($('captchaModalImg')) {
+    $('captchaModalImg').addEventListener('click', doRefreshCaptcha);
+  }
+  if ($('captchaModalForm')) {
+    $('captchaModalForm').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const code = $('captchaModalInput').value.trim();
+      if (!code) return;
+      try {
+        const res = await apiJson('/api/webvpn/login/submit-captcha', {
+          method: 'POST',
+          body: JSON.stringify({ captcha: code }),
+        });
+        if (res.login) renderWebvpnLogin(res.login);
+        if (res.ok) {
+          showToast('WebVPN登录成功，Cookie已热生效');
+          await refreshAll();
+        } else if (res.retryCaptcha) {
+          $('captchaModalInput').value = '';
+          $('captchaModalInput').focus();
+        }
+      } catch (err) {
+        showToast(`提交验证码失败：${err.message}`);
+      }
+    });
+  }
 
   $('btnKeepalive').addEventListener('click', async () => {
     try {

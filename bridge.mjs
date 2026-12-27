@@ -6,6 +6,7 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { createQuotaGuard, estimateRequestTokens } from './plugins/quota-guard.mjs';
+import { createWebvpnSessionManager } from './plugins/webvpn-session.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -196,11 +197,17 @@ function loadInitialConfig() {
     ? adminTokenFileSetting
     : path.resolve(path.dirname(ENV_FILE), adminTokenFileSetting);
 
+  const credsFileSetting = process.env.WEBVPN_CREDS_FILE || pick('WEBVPN_CREDS_FILE', '.webvpn_creds.json');
+  const resolvedCredsFile = path.isAbsolute(credsFileSetting)
+    ? credsFileSetting
+    : path.resolve(path.dirname(ENV_FILE), credsFileSetting);
+
   return {
     bridgeHost: pick('BRIDGE_HOST', '127.0.0.1').trim(),
     bridgePort: Number(pick('BRIDGE_PORT', '18433')) || 18433,
     adminHost: pick('ADMIN_HOST', '127.0.0.1').trim(),
     adminPort: Number(pick('ADMIN_PORT', '18434')) || 18434,
+    adminAuthEnabled: String(pick('ADMIN_AUTH_ENABLED', 'true')).toLowerCase() !== 'false',
     adminToken: pick('ADMIN_TOKEN', '').trim(),
     adminTokenFileSetting,
     adminTokenFilePath: resolvedAdminTokenFile,
@@ -210,6 +217,7 @@ function loadInitialConfig() {
     envWebvpnCookie: normalizeCookie(pick('WEBVPN_COOKIE', '')),
     cookieFileSetting,
     cookieFilePath: resolvedCookieFile,
+    credsFilePath: resolvedCredsFile,
     poolFilePath: resolvedPoolFile,
     quotaFilePath: resolvedQuotaFile,
     keepaliveMinutes: Math.max(0, Number(pick('WEBVPN_KEEPALIVE_MINUTES', '10')) || 0),
@@ -243,7 +251,7 @@ const adminSessionCookieValue = crypto
   .digest('hex');
 const ADMIN_COOKIE_NAME = 'hfut_admin_session';
 
-if (adminTokenIsEphemeral) {
+if (config.adminAuthEnabled && adminTokenIsEphemeral) {
   try {
     writeFileAtomic(config.adminTokenFilePath, `${activeAdminToken}\n`, { mode: 0o600 });
   } catch (err) {
@@ -273,6 +281,19 @@ function getActiveWebvpnCookie() {
   return config.envWebvpnCookie || '';
 }
 
+function saveWebvpnCookie(rawCookie) {
+  const norm = normalizeCookie(rawCookie);
+  if (!norm) return '';
+  writeFileAtomic(config.cookieFilePath, norm + '\n');
+  const stat = fs.statSync(config.cookieFilePath);
+  cachedFileCookie = norm;
+  cachedFileCookieMtime = stat.mtimeMs;
+  config.envWebvpnCookie = '';
+  return norm;
+}
+
+const WENGINE_PREFIX_RE = /^(\/(?:https?|http-\d+)\/[0-9a-fA-F]+)/;
+
 function isWebvpnUpstream() {
   try {
     const u = new URL(config.upstreamBaseUrl);
@@ -300,6 +321,9 @@ function saveConfigPatch(patch) {
     const parsed = new URL(cleaned);
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
       throw new Error('UPSTREAM_BASE_URL 必须以 http:// 或 https:// 开头');
+    }
+    if (parsed.hostname.includes('webvpn') && !WENGINE_PREFIX_RE.test(parsed.pathname)) {
+      throw new Error('WebVPN 上游地址必须包含 /http/<映射串> 路径前缀，不能只填裸域名');
     }
     config.upstreamBaseUrl = cleaned;
   }
@@ -348,12 +372,7 @@ function saveConfigPatch(patch) {
       fs.unlinkSync(config.cookieFilePath);
     }
   } else if (typeof patch.webvpnCookie === 'string' && patch.webvpnCookie.trim()) {
-    const norm = normalizeCookie(patch.webvpnCookie);
-    writeFileAtomic(config.cookieFilePath, norm + '\n');
-    const stat = fs.statSync(config.cookieFilePath);
-    cachedFileCookie = norm;
-    cachedFileCookieMtime = stat.mtimeMs;
-    config.envWebvpnCookie = '';
+    saveWebvpnCookie(patch.webvpnCookie);
   }
 
   const envLines = [
@@ -361,6 +380,7 @@ function saveConfigPatch(patch) {
     `BRIDGE_PORT=${formatEnvValue(config.bridgePort)}`,
     `ADMIN_HOST=${formatEnvValue(config.adminHost)}`,
     `ADMIN_PORT=${formatEnvValue(config.adminPort)}`,
+    `ADMIN_AUTH_ENABLED=${formatEnvValue(config.adminAuthEnabled)}`,
     `ADMIN_TOKEN=${formatEnvValue(config.adminToken)}`,
     `UPSTREAM_BASE_URL=${formatEnvValue(config.upstreamBaseUrl)}`,
     `AI4S_API_KEY=${formatEnvValue(config.ai4sApiKey)}`,
@@ -390,12 +410,63 @@ const metrics = {
   totalLatencyMs: 0,
 };
 
-const webvpnState = {
-  status: 'unknown', // unknown | online | expired | error | unconfigured
-  lastCheckedAt: null,
-  lastHttpStatus: null,
-  lastMessage: '尚未检测',
-};
+function loadWebvpnCreds() {
+  try {
+    if (!fs.existsSync(config.credsFilePath)) return { username: '', password: '' };
+    const parsed = JSON.parse(fs.readFileSync(config.credsFilePath, 'utf8'));
+    return {
+      username: typeof parsed?.username === 'string' ? parsed.username.trim() : '',
+      password: typeof parsed?.password === 'string' ? parsed.password : '',
+    };
+  } catch {
+    return { username: '', password: '' };
+  }
+}
+
+function getPublicWebvpnCreds() {
+  const c = loadWebvpnCreds();
+  return {
+    configured: Boolean(c.username && c.password),
+    username: c.username,
+    usernameMasked: c.username ? maskSecret(c.username) : '',
+    passwordSet: Boolean(c.password),
+  };
+}
+
+function saveWebvpnCreds({ username, password, clear } = {}) {
+  if (clear === true) {
+    if (fs.existsSync(config.credsFilePath)) {
+      fs.unlinkSync(config.credsFilePath);
+    }
+    return getPublicWebvpnCreds();
+  }
+  const existing = loadWebvpnCreds();
+  const nextUser = typeof username === 'string' ? username.trim() : existing.username;
+  const nextPass =
+    typeof password === 'string' && password.length > 0 ? password : existing.password;
+  if (!nextUser || !nextPass) {
+    throw new Error('账号和密码均不能为空');
+  }
+  writeFileAtomic(
+    config.credsFilePath,
+    `${JSON.stringify({ username: nextUser, password: nextPass }, null, 2)}\n`,
+    { mode: 0o600 }
+  );
+  return getPublicWebvpnCreds();
+}
+
+const webvpnProfileDir = path.resolve(path.dirname(ENV_FILE), '.webvpn_browser_profile');
+const webvpnSession = createWebvpnSessionManager({
+  getActiveCookie: () => getActiveWebvpnCookie(),
+  saveCookie: (cookieStr) => saveWebvpnCookie(cookieStr),
+  getUpstreamBaseUrl: () => config.upstreamBaseUrl,
+  isWebvpnUpstream: () => isWebvpnUpstream(),
+  getWebvpnOrigin: () => getWebvpnOrigin(),
+  getProfileDir: () => webvpnProfileDir,
+  getCreds: () => loadWebvpnCreds(),
+  onLog: (entry) => emitLog(entry),
+  onStatusChange: () => broadcastStatus(),
+});
 
 const logs = [];
 const sseClients = new Set();
@@ -510,110 +581,7 @@ function sendJson(res, statusCode, obj) {
 let keepaliveTimer = null;
 
 async function runKeepaliveCheck() {
-  const cookie = getActiveWebvpnCookie();
-  if (!cookie) {
-    webvpnState.status = isWebvpnUpstream() ? 'unconfigured' : 'unknown';
-    webvpnState.lastCheckedAt = formatTimestamp();
-    webvpnState.lastHttpStatus = null;
-    webvpnState.lastMessage = isWebvpnUpstream() ? '未配置 WebVPN Cookie' : '当前为直连模式（未配置 Cookie）';
-    broadcastStatus();
-    return { ...webvpnState };
-  }
-
-  const origin = getWebvpnOrigin();
-  const targetUrl = new URL('/', origin);
-  const clientMod = targetUrl.protocol === 'https:' ? https : http;
-  const started = Date.now();
-
-  return new Promise((resolve) => {
-    const req = clientMod.request(
-      targetUrl,
-      {
-        method: 'GET',
-        timeout: 15000,
-        headers: {
-          Host: targetUrl.host,
-          Cookie: cookie,
-          'Accept-Encoding': 'identity',
-          'User-Agent': 'HFUT-AI4S-Bridge/1.0',
-        },
-      },
-      (res) => {
-        const status = res.statusCode || 0;
-        const location = String(res.headers.location || '');
-        const contentType = String(res.headers['content-type'] || '').toLowerCase();
-        const chunks = [];
-        let bytes = 0;
-
-        res.on('data', (c) => {
-          if (bytes < 4096) {
-            chunks.push(c);
-            bytes += c.length;
-          }
-        });
-
-        res.on('end', () => {
-          const durationMs = Date.now() - started;
-          const preview = Buffer.concat(chunks).toString('utf8');
-          const isRedirectLogin =
-            (status >= 300 && status < 400) ||
-            location.toLowerCase().includes('/login');
-          const looksLikeLoginPage =
-            contentType.includes('text/html') &&
-            (preview.includes('cas/login') || preview.includes('统一身份认证'));
-
-          webvpnState.lastCheckedAt = formatTimestamp();
-          webvpnState.lastHttpStatus = status;
-
-          if (isRedirectLogin || looksLikeLoginPage) {
-            webvpnState.status = 'expired';
-            webvpnState.lastMessage = `会话已过期 (HTTP ${status})，请重新登录 WebVPN 更新 Cookie`;
-          } else if (status >= 200 && status < 300) {
-            webvpnState.status = 'online';
-            webvpnState.lastMessage = `会话有效 (HTTP ${status})`;
-          } else {
-            webvpnState.status = 'error';
-            webvpnState.lastMessage = `保活异常 (HTTP ${status})`;
-          }
-
-          emitLog({
-            method: 'KEEPALIVE',
-            path: targetUrl.pathname,
-            model: '-',
-            status,
-            durationMs,
-            kind: 'keepalive',
-          });
-          broadcastStatus();
-          resolve({ ...webvpnState });
-        });
-      }
-    );
-
-    req.on('timeout', () => {
-      req.destroy(new Error('KEEPALIVE_TIMEOUT'));
-    });
-
-    req.on('error', (err) => {
-      const durationMs = Date.now() - started;
-      webvpnState.status = 'error';
-      webvpnState.lastCheckedAt = formatTimestamp();
-      webvpnState.lastHttpStatus = null;
-      webvpnState.lastMessage = `保活连接失败: ${err.code || err.message}`;
-      emitLog({
-        method: 'KEEPALIVE',
-        path: '/',
-        model: '-',
-        status: 502,
-        durationMs,
-        kind: 'keepalive',
-      });
-      broadcastStatus();
-      resolve({ ...webvpnState });
-    });
-
-    req.end();
-  });
+  return webvpnSession.runKeepaliveCheck();
 }
 
 function resetKeepaliveTimer() {
@@ -1193,12 +1161,13 @@ async function handleBridgeRequest(req, res) {
           const isHtmlLogin = upstreamCt.includes('text/html');
           if (isRedirect || isHtmlLogin) {
             upstreamRes.destroy();
-            webvpnState.status = 'expired';
-            webvpnState.lastCheckedAt = formatTimestamp();
-            webvpnState.lastHttpStatus = upstreamStatus;
-            webvpnState.lastMessage = isRedirect
-              ? `上游返回重定向 (${upstreamStatus})，WebVPN 会话可能已过期`
-              : `上游返回 HTML 页面 (${upstreamStatus})，WebVPN 会话可能已过期`;
+            webvpnSession.markExpired(
+              upstreamStatus,
+              isRedirect
+                ? `上游返回重定向(${upstreamStatus})，WebVPN会话可能已过期`
+                : `上游返回HTML页面(${upstreamStatus})，WebVPN会话可能已过期`,
+              isRedirect ? 'proxy_redirect_login' : 'proxy_login_page'
+            );
             releaseQuota();
             finalizeMetric(502, candidate.name);
             sendJson(res, 502, {
@@ -1208,6 +1177,11 @@ async function handleBridgeRequest(req, res) {
               },
             });
             return finishAttempt({ done: true });
+          }
+
+          // 自动捕获上游下发的 Set-Cookie 并热更新到本地 Cookie 文件
+          if (upstreamRes.headers['set-cookie'] && (isWebvpnUpstream() || getActiveWebvpnCookie())) {
+            webvpnSession.applyUpstreamSetCookie(upstreamRes.headers['set-cookie'], 'proxy');
           }
 
           // 若命中可重试状态码（429/402/401/403/5xx），先标记该 Key 状态；若有下一个候选则无缝切换
@@ -1638,10 +1612,10 @@ function parseCurlInput(raw) {
   let baseUrl = '';
   if (extractedUrl) {
     const u = new URL(extractedUrl);
-    const wengineMatch = u.pathname.match(/^(\/(?:https?|http-\d+)\/[0-9a-fA-F]+)/);
+    const wengineMatch = u.pathname.match(WENGINE_PREFIX_RE);
     if (wengineMatch) {
       baseUrl = `${u.origin}${wengineMatch[1]}`;
-    } else {
+    } else if (!u.hostname.includes('webvpn')) {
       baseUrl = u.origin;
     }
   }
@@ -1798,7 +1772,7 @@ function getPublicStatus() {
       contextMaxMessages: config.contextMaxMessages,
       tailscalePublicUrl: config.tailscalePublicUrl,
     },
-    webvpn: { ...webvpnState },
+    webvpn: { ...webvpnSession.getPublicState(), creds: getPublicWebvpnCreds() },
     metrics: {
       totalRequests: metrics.totalRequests,
       successRequests: metrics.successRequests,
@@ -1853,6 +1827,9 @@ function parseCookies(cookieHeader) {
 }
 
 function isAdminAuthorized(req) {
+  if (!config.adminAuthEnabled) {
+    return true;
+  }
   const xAdminToken = req.headers['x-admin-token'];
   if (typeof xAdminToken === 'string' && safeTokenEqual(xAdminToken.trim(), activeAdminToken)) {
     return true;
@@ -2378,7 +2355,7 @@ async function handleAdminRequest(req, res) {
     if (safeTokenEqual(candidate.trim(), activeAdminToken)) {
       res.writeHead(302, {
         Location: '/',
-        'Set-Cookie': `${ADMIN_COOKIE_NAME}=${adminSessionCookieValue}; HttpOnly; SameSite=Strict; Path=/`,
+        'Set-Cookie': `${ADMIN_COOKIE_NAME}=${adminSessionCookieValue}; HttpOnly; SameSite=Strict; Path=/; Max-Age=2592000`,
         'Cache-Control': 'no-store',
       });
       return res.end();
@@ -2391,7 +2368,10 @@ async function handleAdminRequest(req, res) {
   }
 
   if (method === 'GET' && pathname === '/api/auth/check') {
-    return sendJson(res, 200, { authenticated: isAdminAuthorized(req) });
+    return sendJson(res, 200, {
+      authenticated: isAdminAuthorized(req),
+      authEnabled: config.adminAuthEnabled,
+    });
   }
 
   if (method === 'POST' && pathname === '/api/auth/login') {
@@ -2405,7 +2385,7 @@ async function handleAdminRequest(req, res) {
       res.writeHead(200, {
         'Content-Type': 'application/json; charset=utf-8',
         'Cache-Control': 'no-store',
-        'Set-Cookie': `${ADMIN_COOKIE_NAME}=${adminSessionCookieValue}; HttpOnly; SameSite=Strict; Path=/`,
+        'Set-Cookie': `${ADMIN_COOKIE_NAME}=${adminSessionCookieValue}; HttpOnly; SameSite=Strict; Path=/; Max-Age=2592000`,
       });
       return res.end(JSON.stringify({ ok: true }));
     } catch {
@@ -2746,6 +2726,74 @@ async function handleAdminRequest(req, res) {
     return sendJson(res, 200, { ok: true, webvpn: result });
   }
 
+  if (method === 'GET' && pathname === '/api/webvpn/status') {
+    return sendJson(res, 200, { ...webvpnSession.getPublicState(), creds: getPublicWebvpnCreds() });
+  }
+
+  if (method === 'GET' && pathname === '/api/webvpn/creds') {
+    return sendJson(res, 200, getPublicWebvpnCreds());
+  }
+
+  if (method === 'POST' && pathname === '/api/webvpn/creds') {
+    try {
+      const raw = await readRawBody(req, 65536);
+      const body = raw.length > 0 ? JSON.parse(raw.toString('utf8')) : {};
+      const creds = saveWebvpnCreds({
+        username: body.username,
+        password: body.password,
+        clear: body.clear === true,
+      });
+      emitLog({
+        method: 'WEBVPN_CREDS',
+        path: body.clear === true ? '/clear' : '/save',
+        model: '-',
+        status: 200,
+        durationMs: 0,
+        kind: 'system',
+      });
+      broadcastStatus();
+      return sendJson(res, 200, { ok: true, creds });
+    } catch (err) {
+      return sendJson(res, 400, { ok: false, error: err.message });
+    }
+  }
+
+  if (method === 'POST' && pathname === '/api/webvpn/login/start') {
+    try {
+      const raw = await readRawBody(req, 65536);
+      const body = raw.length > 0 ? JSON.parse(raw.toString('utf8')) : {};
+      const result = await webvpnSession.startBrowserLogin({
+        loginUrl: typeof body.loginUrl === 'string' ? body.loginUrl : '',
+        mode: typeof body.mode === 'string' ? body.mode : 'auto',
+        timeoutMs: body.timeoutMs,
+      });
+      return sendJson(res, result.ok ? 200 : 400, result);
+    } catch (err) {
+      return sendJson(res, 400, { ok: false, error: err.message });
+    }
+  }
+
+  if (method === 'POST' && pathname === '/api/webvpn/login/refresh-captcha') {
+    const result = await webvpnSession.refreshCaptcha();
+    return sendJson(res, result.ok ? 200 : 400, result);
+  }
+
+  if (method === 'POST' && pathname === '/api/webvpn/login/submit-captcha') {
+    try {
+      const raw = await readRawBody(req, 65536);
+      const body = raw.length > 0 ? JSON.parse(raw.toString('utf8')) : {};
+      const result = await webvpnSession.submitCaptcha(body.captcha);
+      return sendJson(res, result.ok || result.retryCaptcha ? 200 : 400, result);
+    } catch (err) {
+      return sendJson(res, 400, { ok: false, error: err.message });
+    }
+  }
+
+  if (method === 'POST' && pathname === '/api/webvpn/login/cancel') {
+    const result = await webvpnSession.cancelBrowserLogin();
+    return sendJson(res, 200, result);
+  }
+
   if (method === 'POST' && pathname === '/api/test/acceptance') {
     try {
       const raw = await readRawBody(req, 65536);
@@ -2865,15 +2913,18 @@ function onServerReady() {
     const adminBaseUrl = `http://${formatHostForUrl(config.adminHost)}:${config.adminPort}`;
     console.log(`AI4S Bridge listening on http://${formatHostForUrl(config.bridgeHost)}:${config.bridgePort}`);
     console.log(`Admin Console listening on ${adminBaseUrl}`);
-    if (adminTokenIsEphemeral) {
+    if (!config.adminAuthEnabled) {
+      console.log('Admin Console auth disabled (ADMIN_AUTH_ENABLED=false; loopback + CSRF protection active)');
+    } else if (adminTokenIsEphemeral) {
       console.log(`Admin Login URL: ${adminBaseUrl}/?token=${activeAdminToken}`);
       console.log(`Admin Token saved to: ${config.adminTokenFilePath}`);
     } else {
       console.log('Admin Console auth enabled (via configured ADMIN_TOKEN)');
     }
-    const adminOpenUrl = adminTokenIsEphemeral
-      ? `${adminBaseUrl}/?token=${activeAdminToken}`
-      : adminBaseUrl;
+    const adminOpenUrl =
+      config.adminAuthEnabled && adminTokenIsEphemeral
+        ? `${adminBaseUrl}/?token=${activeAdminToken}`
+        : adminBaseUrl;
     openBrowserUrl(adminOpenUrl);
     resetKeepaliveTimer();
     quotaGuard.startPolling();
@@ -2889,7 +2940,8 @@ adminServer.listen(config.adminPort, config.adminHost, onServerReady);
 function shutdown() {
   if (keepaliveTimer) clearInterval(keepaliveTimer);
   quotaGuard.stopPolling();
-  if (adminTokenIsEphemeral) {
+  webvpnSession.shutdown();
+  if (config.adminAuthEnabled && adminTokenIsEphemeral) {
     try {
       if (fs.existsSync(config.adminTokenFilePath)) {
         fs.unlinkSync(config.adminTokenFilePath);
