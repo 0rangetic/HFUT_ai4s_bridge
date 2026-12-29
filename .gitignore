@@ -11,6 +11,8 @@
 .pool.json*
 .quota.json
 .quota.json*
+.burner.json
+.burner.json*
 .admin_token
 .admin_token*
 *.pem

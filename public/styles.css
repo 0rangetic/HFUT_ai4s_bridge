@@ -742,6 +742,55 @@ textarea:focus, input:focus, select:focus {
   }
 }
 
+.burner-msg {
+  margin-bottom: 10px;
+}
+
+.burner-progress-wrap {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 12px;
+}
+
+.burner-progress-track {
+  flex: 1;
+  height: 10px;
+  border-radius: 999px;
+  background: #e2e8f0;
+  overflow: hidden;
+}
+
+.burner-progress-fill {
+  height: 100%;
+  background: linear-gradient(90deg, #2563eb, #f59e0b);
+  border-radius: 999px;
+  transition: width 0.25s ease;
+}
+
+.burner-progress-pct {
+  min-width: 44px;
+  text-align: right;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-secondary, #475569);
+}
+
+.burner-presets {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.burner-sep {
+  width: 1px;
+  height: 16px;
+  background: var(--border);
+  margin: 0 4px;
+}
+
 .auth-overlay {
   position: fixed;
   inset: 0;
@@ -791,4 +840,175 @@ textarea:focus, input:focus, select:focus {
 .hint-required-missing {
   color: #dc2626 !important;
   font-weight: 600;
+}
+
+.award-card {
+  width: 100%;
+  max-width: 560px;
+  background: linear-gradient(160deg, #fffdf5 0%, #fef3c7 100%);
+  border: 6px solid #b91c1c;
+  border-radius: 14px;
+  padding: 12px;
+  box-shadow: 0 24px 60px rgba(15, 23, 42, 0.38);
+}
+
+.award-inner {
+  position: relative;
+  border: 2px dashed #d97706;
+  border-radius: 8px;
+  padding: 28px 26px 22px;
+  background: rgba(255, 255, 255, 0.58);
+  overflow: hidden;
+}
+
+.award-header {
+  text-align: center;
+  margin-bottom: 18px;
+}
+
+.award-header h2 {
+  margin: 0;
+  font-size: 30px;
+  letter-spacing: 0.25em;
+  color: #991b1b;
+  font-weight: 800;
+}
+
+.award-subtitle {
+  margin: 6px 0 0;
+  font-size: 11px;
+  letter-spacing: 0.16em;
+  color: #b45309;
+  font-weight: 600;
+}
+
+.award-headline {
+  text-align: center;
+  font-size: 21px;
+  font-weight: 700;
+  color: #7c2d12;
+  padding: 14px 10px;
+  margin-bottom: 16px;
+  border-top: 1px solid rgba(217, 119, 6, 0.35);
+  border-bottom: 1px solid rgba(217, 119, 6, 0.35);
+}
+
+.award-headline span {
+  font-size: 28px;
+  color: #dc2626;
+  font-weight: 900;
+  padding: 0 4px;
+}
+
+.award-details {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px 14px;
+  font-size: 13px;
+  color: #78350f;
+  margin-bottom: 22px;
+}
+
+.award-details div:last-child {
+  grid-column: span 2;
+}
+
+.award-details strong {
+  color: #451a03;
+}
+
+.award-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding-right: 6px;
+}
+
+.award-org-name {
+  font-size: 15px;
+  font-weight: 700;
+  color: #991b1b;
+}
+
+.award-org-sub {
+  font-size: 12px;
+  color: #b45309;
+}
+
+.award-seal {
+  width: 82px;
+  height: 82px;
+  border: 3px double rgba(220, 38, 38, 0.85);
+  border-radius: 999px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  color: rgba(220, 38, 38, 0.88);
+  font-size: 12px;
+  font-weight: 800;
+  letter-spacing: 0.08em;
+  line-height: 1.3;
+  transform: rotate(-14deg);
+  background: rgba(254, 242, 242, 0.45);
+  user-select: none;
+}
+
+.award-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 10px;
+  margin-top: 12px;
+}
+
+@media (max-width: 560px) {
+  .award-details {
+    grid-template-columns: 1fr;
+  }
+  .award-details div:last-child {
+    grid-column: span 1;
+  }
+}
+
+.burner-disclaimer {
+  margin-top: 8px;
+  padding: 12px 14px;
+  border: 1px solid #fecaca;
+  border-radius: 10px;
+  background: #fef2f2;
+  color: #7f1d1d;
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+.burner-disclaimer-title {
+  font-weight: 700;
+  color: #991b1b;
+  margin-bottom: 6px;
+}
+
+.burner-disclaimer ol {
+  margin: 0 0 10px;
+  padding-left: 18px;
+}
+
+.burner-disclaimer li {
+  margin-bottom: 4px;
+}
+
+.burner-disclaimer-check {
+  padding-top: 8px;
+  border-top: 1px dashed #fca5a5;
+  color: #991b1b;
+  font-weight: 600;
+}
+
+.award-disclaimer {
+  margin-top: 12px;
+  padding-top: 8px;
+  border-top: 1px dashed rgba(180, 83, 9, 0.35);
+  font-size: 11px;
+  line-height: 1.5;
+  color: #92400e;
+  text-align: center;
 }

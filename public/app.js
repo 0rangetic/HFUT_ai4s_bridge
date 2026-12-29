@@ -4,6 +4,13 @@ let dirtyKeepalive = false;
 let dirtyThinkingMode = false;
 let dirtyContextTrim = false;
 let dirtyQuotaForm = false;
+let dirtyBurnerForm = false;
+let lastBurnerRunning = false;
+let lastAwardedRunId = '';
+let pendingAwardRunId = '';
+let lastErrorToastRunId = '';
+let lastCompletedBurnerRuntime = null;
+let latestPoolState = null;
 let latestStatusSnapshot = null;
 let eventSource = null;
 
@@ -240,6 +247,9 @@ function renderStatus(data) {
   if (quota) {
     renderQuota(quota);
   }
+  if (data.burner) {
+    renderBurner(data.burner);
+  }
 }
 
 function renderWebvpnCreds(creds) {
@@ -451,6 +461,8 @@ function prependLog(entry) {
 
 function renderPool(pool) {
   if (!pool) return;
+  latestPoolState = pool;
+  refreshBurnerKeyOptions(pool);
   if (document.activeElement !== $('poolStrategySelect')) {
     $('poolStrategySelect').value = pool.strategy || 'round_robin';
   }
@@ -1228,6 +1240,393 @@ function bindEvents() {
       showToast(`操作失败：${err.message}`);
     }
   });
+
+  bindBurnerEvents();
+}
+
+const BURNER_PRESET_MODELS = new Set([
+  'GLM-5.3',
+  'DeepSeek-V4.1-Flash',
+  'GLM-5.3-Flash',
+  'Qwen3.8-Flash',
+]);
+
+function refreshBurnerKeyOptions(pool) {
+  const sel = $('burnerTargetKey');
+  if (!sel || !pool) return;
+  const prevValue = sel.value;
+  sel.innerHTML = '';
+
+  const autoOpt = document.createElement('option');
+  autoOpt.value = '';
+  autoOpt.textContent = '自动按中转池调度';
+  sel.appendChild(autoOpt);
+
+  if (Array.isArray(pool.keys)) {
+    for (const k of pool.keys) {
+      const opt = document.createElement('option');
+      opt.value = k.id;
+      let suffix = '';
+      if (!k.enabled) suffix = ' [已禁用]';
+      else if (k.status === 'cooldown') suffix = ` [冷却${k.cooldownRemainingSec || 0}s]`;
+      else if (k.status === 'invalid') suffix = ' [失效]';
+      opt.textContent = `${k.name || k.id} (${k.apiKeyMasked || 'sk-...'} )${suffix}`.replace(' )', ')');
+      sel.appendChild(opt);
+    }
+  }
+
+  if (pool.legacyKeyConfigured) {
+    const legOpt = document.createElement('option');
+    legOpt.value = '__legacy__';
+    legOpt.textContent = '默认Key(.env)';
+    sel.appendChild(legOpt);
+  }
+
+  const stillExists = Array.from(sel.options).some((o) => o.value === prevValue);
+  if (stillExists) {
+    sel.value = prevValue;
+  }
+}
+
+function getSelectedBurnerModel() {
+  const sel = $('burnerModel');
+  const custom = $('burnerCustomModel');
+  if (!sel) return 'GLM-5.3';
+  if (sel.value === '__custom__') {
+    return (custom?.value || '').trim();
+  }
+  return sel.value;
+}
+
+function setSelectedBurnerModel(modelName) {
+  const sel = $('burnerModel');
+  const custom = $('burnerCustomModel');
+  if (!sel) return;
+  const m = (modelName || 'GLM-5.3').trim();
+  if (BURNER_PRESET_MODELS.has(m)) {
+    sel.value = m;
+    if (custom) custom.classList.add('hidden');
+  } else {
+    sel.value = '__custom__';
+    if (custom) {
+      custom.value = m;
+      custom.classList.remove('hidden');
+    }
+  }
+}
+
+function collectBurnerPayload() {
+  return {
+    targetKeyId: $('burnerTargetKey')?.value || '',
+    model: getSelectedBurnerModel(),
+    targetTokens: Number($('burnerTargetTokens')?.value || 0),
+    chunkTokens: Number($('burnerChunkTokens')?.value || 30000),
+    maxOutputTokens: Number($('burnerMaxOutputTokens')?.value || 1),
+    concurrency: Number($('burnerConcurrency')?.value || 1),
+    delayMs: Number($('burnerDelayMs')?.value || 0),
+    scheduleMinutes: Number($('burnerScheduleMinutes')?.value || 0),
+    antiCacheNonce: Boolean($('burnerAntiCacheNonce')?.checked),
+    stopOnQuotaTripped: Boolean($('burnerStopOnQuota')?.checked),
+  };
+}
+
+function syncBurnerStartButton(isRunning = lastBurnerRunning) {
+  const btn = $('btnBurnerStart');
+  if (!btn) return;
+  const accepted = Boolean($('burnerDisclaimerAccept')?.checked);
+  btn.disabled = Boolean(isRunning) || !accepted;
+}
+
+function renderBurner(burner) {
+  if (!burner) return;
+  const cfg = burner.config || {};
+  const rt = burner.runtime || {};
+
+  const badge = $('burnerStatusBadge');
+  if (badge) {
+    if (rt.running) {
+      setPill(badge, 'pill-warn', '消耗中');
+    } else if (rt.status === 'completed') {
+      setPill(badge, 'pill-ok', '已完成');
+    } else if (rt.status === 'error') {
+      setPill(badge, 'pill-err', '异常停止');
+    } else if (rt.status === 'stopped') {
+      setPill(badge, 'pill-muted', '已停止');
+    } else {
+      setPill(badge, 'pill-muted', '空闲');
+    }
+  }
+
+  if ($('burnerMessageBanner')) {
+    $('burnerMessageBanner').textContent = rt.lastMessage || '尚未启动消耗任务';
+  }
+
+  const burned = Number(rt.runBurnedTokens || 0);
+  const target = Number(rt.runTargetTokens || 0);
+  if ($('burnerRunProgress')) {
+    $('burnerRunProgress').textContent = `${burned.toLocaleString()} / ${target.toLocaleString()}`;
+  }
+  if ($('burnerRunMeta')) {
+    $('burnerRunMeta').textContent = `模型：${rt.runModel || '-'} · 定向Key：${rt.runTargetKeyName || '-'} · 成功${rt.runRequests || 0}/失败${rt.runErrors || 0}`;
+  }
+  if ($('burnerCurrentTps')) {
+    $('burnerCurrentTps').textContent = `${Number(rt.currentTps || 0).toLocaleString()} tok/s`;
+  }
+  if ($('burnerRatioHint')) {
+    const ratio = Number(rt.charsPerToken || 4).toFixed(2);
+    $('burnerRatioHint').textContent = `校准比例：${ratio} char/tok`;
+  }
+  if ($('burnerDailyTotal')) {
+    $('burnerDailyTotal').textContent = `${Number(rt.dailyBurnedTokens || 0).toLocaleString()} / ${Number(rt.totalBurnedTokens || 0).toLocaleString()}`;
+  }
+  if ($('burnerTotalRunsHint')) {
+    $('burnerTotalRunsHint').textContent = `累计运行：${Number(rt.totalRuns || 0)}次`;
+  }
+
+  const pct = target > 0 ? Math.min(100, Math.round((burned / target) * 100)) : 0;
+  if ($('burnerProgressFill')) {
+    $('burnerProgressFill').style.width = `${pct}%`;
+  }
+  if ($('burnerProgressPct')) {
+    $('burnerProgressPct').textContent = `${pct}%`;
+  }
+
+  syncBurnerStartButton(Boolean(rt.running));
+  if ($('btnBurnerStop')) $('btnBurnerStop').disabled = !rt.running;
+
+  if (!rt.running && burned > 0) {
+    lastCompletedBurnerRuntime = { ...rt };
+  }
+  if ($('btnBurnerAward')) {
+    $('btnBurnerAward').disabled = !lastCompletedBurnerRuntime;
+  }
+  const justFinishedThisRun = lastBurnerRunning === true || (Boolean(rt.runId) && rt.runId === pendingAwardRunId);
+  if (
+    !rt.running &&
+    rt.status === 'completed' &&
+    burned > 0 &&
+    rt.runId &&
+    rt.runId !== lastAwardedRunId &&
+    justFinishedThisRun
+  ) {
+    lastAwardedRunId = rt.runId;
+    if (pendingAwardRunId === rt.runId) pendingAwardRunId = '';
+    openBurnerAward(rt);
+  } else if (
+    !rt.running &&
+    rt.status === 'error' &&
+    rt.runId &&
+    rt.runId !== lastErrorToastRunId &&
+    justFinishedThisRun
+  ) {
+    lastErrorToastRunId = rt.runId;
+    if (pendingAwardRunId === rt.runId) pendingAwardRunId = '';
+    showToast(rt.lastMessage || '消耗任务执行失败');
+  }
+  lastBurnerRunning = Boolean(rt.running);
+
+  const form = $('burnerForm');
+  const editing = form && form.contains(document.activeElement);
+  if (!dirtyBurnerForm && !editing) {
+    if (latestPoolState) refreshBurnerKeyOptions(latestPoolState);
+    const keySel = $('burnerTargetKey');
+    if (keySel && Array.from(keySel.options).some((o) => o.value === (cfg.targetKeyId || ''))) {
+      keySel.value = cfg.targetKeyId || '';
+    }
+    setSelectedBurnerModel(cfg.model || 'GLM-5.3');
+    if ($('burnerTargetTokens')) $('burnerTargetTokens').value = cfg.targetTokens ?? 100000;
+    if ($('burnerChunkTokens')) $('burnerChunkTokens').value = cfg.chunkTokens ?? 30000;
+    if ($('burnerMaxOutputTokens')) $('burnerMaxOutputTokens').value = cfg.maxOutputTokens ?? 1;
+    if ($('burnerConcurrency')) $('burnerConcurrency').value = cfg.concurrency ?? 1;
+    if ($('burnerDelayMs')) $('burnerDelayMs').value = cfg.delayMs ?? 200;
+    if ($('burnerScheduleMinutes')) $('burnerScheduleMinutes').value = cfg.scheduleMinutes ?? 0;
+    if ($('burnerAntiCacheNonce')) $('burnerAntiCacheNonce').checked = cfg.antiCacheNonce !== false;
+    if ($('burnerStopOnQuota')) $('burnerStopOnQuota').checked = cfg.stopOnQuotaTripped !== false;
+  }
+}
+
+function bindBurnerEvents() {
+  const form = $('burnerForm');
+  if (!form) return;
+
+  form.addEventListener('input', () => {
+    dirtyBurnerForm = true;
+  });
+  form.addEventListener('change', () => {
+    dirtyBurnerForm = true;
+  });
+
+  if ($('burnerModel')) {
+    $('burnerModel').addEventListener('change', () => {
+      const custom = $('burnerCustomModel');
+      if (!custom) return;
+      if ($('burnerModel').value === '__custom__') {
+        custom.classList.remove('hidden');
+        custom.focus();
+      } else {
+        custom.classList.add('hidden');
+      }
+    });
+  }
+
+  if ($('btnBurnerPresetGlm')) {
+    $('btnBurnerPresetGlm').addEventListener('click', () => {
+      setSelectedBurnerModel('GLM-5.3');
+      $('burnerChunkTokens').value = 30000;
+      $('burnerMaxOutputTokens').value = 1;
+      $('burnerConcurrency').value = 1;
+      dirtyBurnerForm = true;
+      showToast('已切换为GLM-5.3预设');
+    });
+  }
+
+  if ($('btnBurnerPresetDs')) {
+    $('btnBurnerPresetDs').addEventListener('click', () => {
+      setSelectedBurnerModel('DeepSeek-V4.1-Flash');
+      $('burnerChunkTokens').value = 48000;
+      $('burnerMaxOutputTokens').value = 1;
+      $('burnerConcurrency').value = 2;
+      dirtyBurnerForm = true;
+      showToast('已切换为DeepSeek预设');
+    });
+  }
+
+  document.querySelectorAll('.burner-add-tok').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const amount = Number(btn.dataset.tokens || 0);
+      if (amount > 0 && $('burnerTargetTokens')) {
+        $('burnerTargetTokens').value = amount;
+        dirtyBurnerForm = true;
+      }
+    });
+  });
+
+  form.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    try {
+      const payload = collectBurnerPayload();
+      const res = await apiJson('/api/burner/config', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      });
+      dirtyBurnerForm = false;
+      renderBurner(res.burner);
+      showToast('消耗装置配置已保存');
+    } catch (err) {
+      showToast(`保存失败：${err.message}`);
+    }
+  });
+
+  if ($('burnerDisclaimerAccept')) {
+    $('burnerDisclaimerAccept').addEventListener('change', () => {
+      syncBurnerStartButton(lastBurnerRunning);
+    });
+  }
+  syncBurnerStartButton(false);
+
+  $('btnBurnerStart').addEventListener('click', async () => {
+    if (!$('burnerDisclaimerAccept')?.checked) {
+      showToast('请先阅读并勾选同意免责声明');
+      return;
+    }
+    try {
+      const payload = collectBurnerPayload();
+      const res = await apiJson('/api/burner/start', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      });
+      dirtyBurnerForm = false;
+      pendingAwardRunId = res.burner?.runtime?.runId || '';
+      renderBurner(res.burner);
+      showToast(`已启动消耗任务：${payload.model}（目标${Number(payload.targetTokens).toLocaleString()} Token）`);
+    } catch (err) {
+      showToast(`启动失败：${err.message}`);
+    }
+  });
+
+  $('btnBurnerStop').addEventListener('click', async () => {
+    try {
+      const res = await apiJson('/api/burner/stop', {
+        method: 'POST',
+        body: JSON.stringify({ reason: '控制台手动停止' }),
+      });
+      renderBurner(res.burner);
+      showToast('已发送紧急停止指令');
+    } catch (err) {
+      showToast(`停止失败：${err.message}`);
+    }
+  });
+
+  $('btnBurnerReset').addEventListener('click', async () => {
+    try {
+      const res = await apiJson('/api/burner/reset', {
+        method: 'POST',
+        body: '{}',
+      });
+      renderBurner(res.burner);
+      showToast('已重置消耗统计');
+    } catch (err) {
+      showToast(`重置失败：${err.message}`);
+    }
+  });
+
+  if ($('btnBurnerAward')) {
+    $('btnBurnerAward').addEventListener('click', () => {
+      if (lastCompletedBurnerRuntime) {
+        openBurnerAward(lastCompletedBurnerRuntime);
+      }
+    });
+  }
+
+  const modal = $('burnerAwardModal');
+  if (modal) {
+    modal.addEventListener('click', (e) => {
+      if (e.target === modal) closeBurnerAward();
+    });
+  }
+  if ($('btnAwardClose')) {
+    $('btnAwardClose').addEventListener('click', closeBurnerAward);
+  }
+  if ($('btnAwardCopy')) {
+    $('btnAwardCopy').addEventListener('click', async () => {
+      const rt = lastCompletedBurnerRuntime || {};
+      const tokens = Number(rt.runBurnedTokens || 0).toLocaleString();
+      const model = rt.runModel || '-';
+      const key = rt.runTargetKeyName || '自动按中转池调度';
+      const tps = Number(rt.currentTps || 0).toLocaleString();
+      const time = rt.runFinishedAt || new Date().toLocaleString();
+      const text = `恭喜！您已浪费 ${tokens} token！（模型：${model}，定向Key：${key}，平均速率：${tps} tok/s，时间：${time}）`;
+      try {
+        await navigator.clipboard.writeText(text);
+        showToast('证书已复制到剪贴板');
+      } catch {
+        showToast('复制失败，请手动选中复制');
+      }
+    });
+  }
+
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && $('burnerAwardModal') && !$('burnerAwardModal').classList.contains('hidden')) {
+      closeBurnerAward();
+    }
+  });
+}
+
+function openBurnerAward(rt) {
+  const modal = $('burnerAwardModal');
+  if (!modal || !rt) return;
+  if ($('awardTokensVal')) $('awardTokensVal').textContent = Number(rt.runBurnedTokens || 0).toLocaleString();
+  if ($('awardModel')) $('awardModel').textContent = rt.runModel || '-';
+  if ($('awardKey')) $('awardKey').textContent = rt.runTargetKeyName || '自动按中转池调度';
+  if ($('awardTps')) $('awardTps').textContent = `${Number(rt.currentTps || 0).toLocaleString()} tok/s`;
+  if ($('awardReqs')) $('awardReqs').textContent = `${Number(rt.runRequests || 0)}次`;
+  if ($('awardTime')) $('awardTime').textContent = rt.runFinishedAt || new Date().toLocaleString();
+  modal.classList.remove('hidden');
+}
+
+function closeBurnerAward() {
+  const modal = $('burnerAwardModal');
+  if (modal) modal.classList.add('hidden');
 }
 
 function connectEvents() {

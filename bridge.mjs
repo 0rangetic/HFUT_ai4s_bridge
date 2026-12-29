@@ -6,6 +6,7 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { createQuotaGuard, estimateRequestTokens } from './plugins/quota-guard.mjs';
+import { createTokenBurner } from './plugins/token-burner.mjs';
 import {
   createWebvpnSessionManager,
   isStaticAssetPath,
@@ -196,6 +197,11 @@ function loadInitialConfig() {
     ? quotaFileSetting
     : path.resolve(path.dirname(ENV_FILE), quotaFileSetting);
 
+  const burnerFileSetting = process.env.BURNER_FILE || pick('BURNER_FILE', '.burner.json');
+  const resolvedBurnerFile = path.isAbsolute(burnerFileSetting)
+    ? burnerFileSetting
+    : path.resolve(path.dirname(ENV_FILE), burnerFileSetting);
+
   const adminTokenFileSetting = process.env.ADMIN_TOKEN_FILE || pick('ADMIN_TOKEN_FILE', '.admin_token');
   const resolvedAdminTokenFile = path.isAbsolute(adminTokenFileSetting)
     ? adminTokenFileSetting
@@ -224,6 +230,7 @@ function loadInitialConfig() {
     credsFilePath: resolvedCredsFile,
     poolFilePath: resolvedPoolFile,
     quotaFilePath: resolvedQuotaFile,
+    burnerFilePath: resolvedBurnerFile,
     keepaliveMinutes: Math.max(0, Number(pick('WEBVPN_KEEPALIVE_MINUTES', '10')) || 0),
     upstreamTimeoutMs: Math.max(1000, Number(pick('UPSTREAM_TIMEOUT_MS', '300000')) || 300000),
     allowXApiKey: String(pick('ALLOW_X_API_KEY', 'true')).toLowerCase() !== 'false',
@@ -249,6 +256,7 @@ if (!isValidAdminHost(config.adminHost)) {
 
 const adminTokenIsEphemeral = !config.adminToken;
 const activeAdminToken = config.adminToken || `adm_${crypto.randomBytes(24).toString('hex')}`;
+const INTERNAL_BURNER_SECRET = crypto.randomBytes(24).toString('hex');
 const adminSessionCookieValue = crypto
   .createHmac('sha256', activeAdminToken)
   .update('hfut-ai4s-admin-session-v1')
@@ -797,6 +805,55 @@ function getCandidateKeys() {
   return [];
 }
 
+function getTargetedCandidateKey(targetKeyId) {
+  recoverExpiredCooldowns();
+  const id = String(targetKeyId || '').trim();
+  if (!id) {
+    return { ok: false, status: 400, type: 'invalid_target_key', message: '未指定目标API Key' };
+  }
+  if (id === '__legacy__') {
+    if (!config.ai4sApiKey) {
+      return { ok: false, status: 503, type: 'no_available_key', message: '默认Key(.env)未配置AI4S_API_KEY' };
+    }
+    if (!quotaGuard.isKeyAllowed('__legacy__')) {
+      return { ok: false, status: 429, type: 'quota_exceeded', message: '默认Key(.env)已触发额度熔断' };
+    }
+    return {
+      ok: true,
+      candidates: [{
+        id: '__legacy__',
+        name: '默认Key(.env)',
+        apiKey: config.ai4sApiKey,
+        isLegacy: true,
+      }],
+    };
+  }
+  const found = poolState.keys.find((k) => k.id === id);
+  if (!found) {
+    return { ok: false, status: 400, type: 'invalid_target_key', message: '指定的API Key不存在' };
+  }
+  if (!found.enabled) {
+    return { ok: false, status: 400, type: 'key_disabled', message: `指定Key「${found.name}」已禁用` };
+  }
+  if (found.status !== 'healthy') {
+    return {
+      ok: false,
+      status: 503,
+      type: 'key_unavailable',
+      message: `指定Key「${found.name}」当前不可用（状态：${found.status}）`,
+    };
+  }
+  if (!quotaGuard.isKeyAllowed(found.id)) {
+    return {
+      ok: false,
+      status: 429,
+      type: 'quota_exceeded',
+      message: `指定Key「${found.name}」已触发额度熔断`,
+    };
+  }
+  return { ok: true, candidates: [found] };
+}
+
 function getAnyActiveApiKey() {
   recoverExpiredCooldowns();
   const healthy = poolState.keys.find((k) => k.enabled && k.status === 'healthy');
@@ -852,6 +909,20 @@ const quotaGuard = createQuotaGuard({
   },
 });
 
+const tokenBurner = createTokenBurner({
+  filePath: config.burnerFilePath,
+  getBridgeBaseUrl: () => `http://${formatHostForUrl(config.bridgeHost)}:${config.bridgePort}`,
+  internalSecret: INTERNAL_BURNER_SECRET,
+  resolveTargetKey: (targetKeyId) => {
+    const res = getTargetedCandidateKey(targetKeyId);
+    if (!res.ok) return { ok: false, error: res.message };
+    const k = res.candidates[0];
+    return { ok: true, id: k.id, name: k.name };
+  },
+  onStateChange: () => broadcastStatus(),
+  onLog: (entry) => emitLog(entry),
+});
+
 function extractUsageObject(obj) {
   const u = obj?.usage || obj?.response?.usage;
   if (!u || typeof u !== 'object') return null;
@@ -895,9 +966,15 @@ async function handleBridgeRequest(req, res) {
     return sendJson(res, 404, { error: { type: 'not_found', message: 'Not Found' } });
   }
 
-  // 3. Bearer Token 鉴权（优先匹配中转池独立Token，兼容全局 BRIDGE_TOKEN）
+  // 3. Bearer Token 鉴权（优先匹配中转池独立Token，兼容全局 BRIDGE_TOKEN；允许内部Token消耗装置凭密钥调用）
+  const internalSecretHeader = req.headers['x-bridge-internal-secret'];
+  const isInternalBurner =
+    typeof internalSecretHeader === 'string' &&
+    safeTokenEqual(internalSecretHeader, INTERNAL_BURNER_SECRET);
   const presentedToken = extractBridgeAuthToken(req, pathname);
-  const authClient = authenticateBridgeClient(presentedToken);
+  const authClient = isInternalBurner
+    ? { type: 'internal', name: 'Token消耗装置', client: null }
+    : authenticateBridgeClient(presentedToken);
   if (!authClient) {
     const durationMs = Date.now() - started;
     metrics.totalRequests += 1;
@@ -935,7 +1012,9 @@ async function handleBridgeRequest(req, res) {
     parsedBody = null;
   }
 
-  const optimizedBody = applySpeedOptimizationsToBody(pathname, parsedBody);
+  const skipSpeedOpt =
+    isInternalBurner && String(req.headers['x-bridge-internal-skip-opt'] || '') === '1';
+  const optimizedBody = skipSpeedOpt ? null : applySpeedOptimizationsToBody(pathname, parsedBody);
   if (optimizedBody) {
     parsedBody = optimizedBody;
     rawBody = Buffer.from(JSON.stringify(optimizedBody), 'utf8');
@@ -956,7 +1035,29 @@ async function handleBridgeRequest(req, res) {
     });
   }
 
-  const candidates = getCandidateKeys();
+  const targetKeyHeader = isInternalBurner
+    ? String(req.headers['x-bridge-internal-target-key'] || '').trim()
+    : '';
+  let candidates;
+  if (targetKeyHeader) {
+    const targeted = getTargetedCandidateKey(targetKeyHeader);
+    if (!targeted.ok) {
+      const durationMs = Date.now() - started;
+      metrics.totalRequests += 1;
+      metrics.errorRequests += 1;
+      emitLog({ method, path: pathname, model, status: targeted.status, durationMs, clientName: authClient.name });
+      broadcastStatus();
+      return sendJson(res, targeted.status, {
+        error: {
+          type: targeted.type,
+          message: targeted.message,
+        },
+      });
+    }
+    candidates = targeted.candidates;
+  } else {
+    candidates = getCandidateKeys();
+  }
   if (candidates.length === 0) {
     const durationMs = Date.now() - started;
     metrics.totalRequests += 1;
@@ -1032,7 +1133,8 @@ async function handleBridgeRequest(req, res) {
       lower === 'x-api-key' ||
       lower === 'cookie' ||
       lower === 'accept-encoding' ||
-      lower === 'content-length'
+      lower === 'content-length' ||
+      lower.startsWith('x-bridge-internal-')
     ) {
       continue;
     }
@@ -1812,6 +1914,7 @@ function getPublicStatus() {
     clash: getClashRulesStatus(),
     poolSummary: getPoolSummary(),
     quota: quotaGuard.getPublicState(),
+    burner: tokenBurner.getPublicState(),
   };
 }
 
@@ -2524,6 +2627,50 @@ async function handleAdminRequest(req, res) {
     }
   }
 
+  if (method === 'GET' && pathname === '/api/burner') {
+    return sendJson(res, 200, tokenBurner.getPublicState());
+  }
+
+  if (method === 'POST' && pathname === '/api/burner/config') {
+    try {
+      const raw = await readRawBody(req, 65536);
+      const body = raw.length > 0 ? JSON.parse(raw.toString('utf8')) : {};
+      const state = tokenBurner.updateConfig(body);
+      return sendJson(res, 200, { ok: true, burner: state });
+    } catch (err) {
+      return sendJson(res, 400, { ok: false, error: err.message });
+    }
+  }
+
+  if (method === 'POST' && pathname === '/api/burner/start') {
+    try {
+      const raw = await readRawBody(req, 65536);
+      const body = raw.length > 0 ? JSON.parse(raw.toString('utf8')) : {};
+      const result = await tokenBurner.startRun(body);
+      return sendJson(res, result.ok ? 200 : 400, result);
+    } catch (err) {
+      return sendJson(res, 400, { ok: false, error: err.message });
+    }
+  }
+
+  if (method === 'POST' && pathname === '/api/burner/stop') {
+    try {
+      const raw = await readRawBody(req, 65536);
+      const body = raw.length > 0 ? JSON.parse(raw.toString('utf8')) : {};
+      const result = tokenBurner.stopRun(
+        typeof body.reason === 'string' && body.reason.trim() ? body.reason.trim() : '用户手动停止'
+      );
+      return sendJson(res, 200, result);
+    } catch (err) {
+      return sendJson(res, 400, { ok: false, error: err.message });
+    }
+  }
+
+  if (method === 'POST' && pathname === '/api/burner/reset') {
+    const result = tokenBurner.resetStats();
+    return sendJson(res, result.ok ? 200 : 400, result);
+  }
+
   if (method === 'POST' && pathname === '/api/pool/strategy') {
     try {
       const raw = await readRawBody(req, 65536);
@@ -2988,6 +3135,7 @@ function onServerReady() {
     openBrowserUrl(adminOpenUrl);
     resetKeepaliveTimer();
     quotaGuard.startPolling();
+    tokenBurner.startScheduler();
     if (getActiveWebvpnCookie() || isWebvpnUpstream()) {
       runKeepaliveCheck().catch(() => {});
     }
@@ -3000,6 +3148,7 @@ adminServer.listen(config.adminPort, config.adminHost, onServerReady);
 function shutdown() {
   if (keepaliveTimer) clearInterval(keepaliveTimer);
   quotaGuard.stopPolling();
+  tokenBurner.shutdown();
   webvpnSession.shutdown();
   if (config.adminAuthEnabled && adminTokenIsEphemeral) {
     try {

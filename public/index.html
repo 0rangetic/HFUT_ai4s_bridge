@@ -413,6 +413,150 @@
         </form>
       </section>
 
+      <!-- 2.9 Token自动消耗装置 -->
+      <section class="card span-2">
+        <div class="card-head">
+          <div>
+            <h2>Token自动消耗装置（Token Burner）</h2>
+            <p class="field-hint">支持定向指定Key与自定义模型/消耗量；基于输入输出同价特性采用超大输入Prefill+极小输出快速消耗，触达额度熔断自动刹停</p>
+          </div>
+          <span id="burnerStatusBadge" class="pill pill-muted">空闲</span>
+        </div>
+
+        <div id="burnerMessageBanner" class="field-hint burner-msg">尚未启动消耗任务</div>
+
+        <div class="quota-metrics">
+          <div class="quota-stat">
+            <div class="kpi-label">本次消耗进度</div>
+            <div id="burnerRunProgress" class="quota-stat-val">0 / 0</div>
+            <div id="burnerRunMeta" class="field-hint">模型：- · 定向Key：-</div>
+          </div>
+          <div class="quota-stat">
+            <div class="kpi-label">当前消耗速率</div>
+            <div id="burnerCurrentTps" class="quota-stat-val">0 tok/s</div>
+            <div id="burnerRatioHint" class="field-hint">校准比例：4.00 char/tok</div>
+          </div>
+          <div class="quota-stat">
+            <div class="kpi-label">今日 / 累计已消耗</div>
+            <div id="burnerDailyTotal" class="quota-stat-val">0 / 0</div>
+            <div id="burnerTotalRunsHint" class="field-hint">累计运行：0次</div>
+          </div>
+        </div>
+
+        <div class="burner-progress-wrap">
+          <div class="burner-progress-track">
+            <div id="burnerProgressFill" class="burner-progress-fill" style="width: 0%"></div>
+          </div>
+          <span id="burnerProgressPct" class="burner-progress-pct">0%</span>
+        </div>
+
+        <div class="burner-presets">
+          <span class="field-label">快捷预设：</span>
+          <button id="btnBurnerPresetGlm" class="btn-mini" type="button">GLM-5.3预设</button>
+          <button id="btnBurnerPresetDs" class="btn-mini" type="button">DeepSeek预设</button>
+          <span class="burner-sep"></span>
+          <span class="field-label">快速加量：</span>
+          <button class="btn-mini burner-add-tok" data-tokens="100000" type="button">10万</button>
+          <button class="btn-mini burner-add-tok" data-tokens="500000" type="button">50万</button>
+          <button class="btn-mini burner-add-tok" data-tokens="1000000" type="button">100万</button>
+          <button class="btn-mini burner-add-tok" data-tokens="5000000" type="button">500万</button>
+        </div>
+
+        <form id="burnerForm" class="form-grid">
+          <div class="field-row-2">
+            <div class="field">
+              <label for="burnerTargetKey" class="field-label">定向消耗Key（开始前选择，严格只消耗该Key）</label>
+              <select id="burnerTargetKey">
+                <option value="">自动按中转池调度</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="burnerModel" class="field-label">消耗模型（开始前选择）</label>
+              <select id="burnerModel">
+                <option value="GLM-5.3">GLM-5.3</option>
+                <option value="DeepSeek-V4.1-Flash">DeepSeek-V4.1-Flash</option>
+                <option value="GLM-5.3-Flash">GLM-5.3-Flash</option>
+                <option value="Qwen3.8-Flash">Qwen3.8-Flash</option>
+                <option value="__custom__">自定义模型...</option>
+              </select>
+              <input id="burnerCustomModel" class="hidden" type="text" placeholder="输入自定义模型名，如 GLM-5.3" />
+            </div>
+          </div>
+
+          <div class="field-row-2">
+            <div class="field">
+              <label for="burnerTargetTokens" class="field-label">本次目标消耗Token数量</label>
+              <input id="burnerTargetTokens" type="number" min="100" step="1000" value="100000" />
+            </div>
+            <div class="field-row-2">
+              <div class="field">
+                <label for="burnerChunkTokens" class="field-label">单次输入上限(Chunk Token)</label>
+                <input id="burnerChunkTokens" type="number" min="100" max="120000" value="30000" />
+              </div>
+              <div class="field">
+                <label for="burnerMaxOutputTokens" class="field-label">最大输出(max_tokens)</label>
+                <input id="burnerMaxOutputTokens" type="number" min="1" max="4096" value="1" />
+              </div>
+            </div>
+          </div>
+
+          <div class="field-row-2">
+            <div class="field-row-2">
+              <div class="field">
+                <label for="burnerConcurrency" class="field-label">并发路数(1~5)</label>
+                <input id="burnerConcurrency" type="number" min="1" max="5" value="1" />
+              </div>
+              <div class="field">
+                <label for="burnerDelayMs" class="field-label">请求间隔(ms)</label>
+                <input id="burnerDelayMs" type="number" min="0" max="60000" value="200" />
+              </div>
+            </div>
+            <div class="field">
+              <label for="burnerScheduleMinutes" class="field-label">定时自动循环(分钟，0关闭)</label>
+              <input id="burnerScheduleMinutes" type="number" min="0" max="1440" value="0" />
+            </div>
+          </div>
+
+          <div class="field-row-2">
+            <div class="field checkbox-field">
+              <label class="checkbox-label">
+                <input id="burnerAntiCacheNonce" type="checkbox" checked />
+                <span>头部附加随机盐（防止意外去重或缓存不计费）</span>
+              </label>
+            </div>
+            <div class="field checkbox-field">
+              <label class="checkbox-label">
+                <input id="burnerStopOnQuota" type="checkbox" checked />
+                <span>触发额度熔断(429)自动停止</span>
+              </label>
+            </div>
+          </div>
+
+          <div class="burner-disclaimer">
+            <div class="burner-disclaimer-title">重要免责声明（使用前请务必仔细阅读）</div>
+            <ol>
+              <li><strong>工具性质与用途限制</strong>：本功能仅为本地调试、接口连通性测试、并发/吞吐压测及配额上限验证的辅助工具，<strong>不构成任何鼓励、教唆或协助浪费、滥用公共算力资源的意思表示</strong>。</li>
+              <li><strong>真实消耗与不可逆风险</strong>：通过本功能发出的所有请求均会真实计入对应API Key或所属账号的额度与计费统计，<strong>一经消耗不可撤销、不可恢复、不可退费</strong>。请在启动前自行核对目标Key、模型与上限参数。</li>
+              <li><strong>严格禁止行为</strong>：严禁使用本工具对<strong>未经明确授权的第三方API Key</strong>发起请求；严禁用于恶意刷量、分布式压测攻击、绕过限流/计费机制或任何违反法律法规、校纪校规及AI4S平台服务协议的行为。</li>
+              <li><strong>全部后果自行承担</strong>：本工具按“现状（AS IS）”提供，开发者与项目维护者不对使用本功能导致的任何直接或间接后果承担任何法律、行政或经济责任，包括但不限于：<strong>额度耗尽、产生额外费用、接口限流/封禁、账号处罚、服务中断或由此引发的一切纠纷与追责</strong>。</li>
+              <li><strong>自主触发原则</strong>：本功能默认不自动运行，所有操作均须由使用者在本地手动配置并主动触发；一旦点击启动，即视为使用者已充分知悉上述全部风险并承诺自行承担全部责任。</li>
+            </ol>
+            <label class="checkbox-label burner-disclaimer-check">
+              <input id="burnerDisclaimerAccept" type="checkbox" />
+              <span>我已阅读并同意上述免责声明，确认仅用于本人合法授权的Key测试并自担全部风险</span>
+            </label>
+          </div>
+
+          <div class="row-actions">
+            <button id="btnBurnerStart" class="btn btn-primary" type="button" disabled>立即开始消耗</button>
+            <button id="btnBurnerStop" class="btn btn-ghost btn-danger-text" type="button" disabled>紧急停止</button>
+            <button id="btnBurnerSave" class="btn btn-secondary" type="submit">保存为默认配置</button>
+            <button id="btnBurnerAward" class="btn btn-ghost" type="button" disabled>查看上次证书</button>
+            <button id="btnBurnerReset" class="btn btn-ghost" type="button">重置统计</button>
+          </div>
+        </form>
+      </section>
+
       <!-- 3. 5项验收与流式SSE实时测试台 -->
       <section class="card span-2">
         <div class="card-head">
@@ -621,6 +765,42 @@
           <button id="btnCancelCaptcha" class="btn btn-ghost" type="button">取消</button>
         </div>
       </form>
+    </div>
+  </div>
+
+  <div id="burnerAwardModal" class="auth-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="awardTitle">
+    <div class="award-card">
+      <div class="award-inner">
+        <div class="award-header">
+          <h2 id="awardTitle">荣 誉 证 书</h2>
+          <p class="award-subtitle">CERTIFICATE OF TOKEN CONSUMPTION</p>
+        </div>
+        <div class="award-headline">
+          恭喜！您已浪费 <span id="awardTokensVal">0</span> token！
+        </div>
+        <div class="award-details">
+          <div><span>使用模型：</span><strong id="awardModel">-</strong></div>
+          <div><span>定向Key：</span><strong id="awardKey">-</strong></div>
+          <div><span>平均速率：</span><strong id="awardTps">0 tok/s</strong></div>
+          <div><span>请求次数：</span><strong id="awardReqs">0次</strong></div>
+          <div><span>颁证时间：</span><strong id="awardTime">-</strong></div>
+        </div>
+        <div class="award-footer">
+          <div class="award-org">
+            <div class="award-org-name">合工大AI4S转发桥</div>
+            <div class="award-org-sub">Token Burner 荣誉颁发</div>
+          </div>
+          <div class="award-seal" aria-hidden="true">
+            <span>算力消耗</span>
+            <span>认 证</span>
+          </div>
+        </div>
+        <div class="award-disclaimer">声明：本页面仅作本机调试记录的本地趣味展示，不代表任何官方立场或背书；所有请求均由使用者本人在本地自主触发，与项目作者无关，相关配额变动及一切合规责任均由使用者自行承担。</div>
+      </div>
+      <div class="award-actions">
+        <button id="btnAwardCopy" class="btn btn-secondary" type="button">复制证书</button>
+        <button id="btnAwardClose" class="btn btn-primary" type="button">收下证书</button>
+      </div>
     </div>
   </div>
 
